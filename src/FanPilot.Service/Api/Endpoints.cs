@@ -29,6 +29,8 @@ public sealed class SettingsDto
     public int? ProcessRetentionDays { get; set; }
     public int? EventRetentionDays { get; set; }
     public string? TemperatureUnit { get; set; }
+    /// <summary>Replaces all custom temperature ranges; an empty object restores the defaults.</summary>
+    public Dictionary<string, TempRange>? TempRanges { get; set; }
     public UiPrefs? Ui { get; set; }
     public HardwareToggles? Hardware { get; set; }
     public SafetyConfig? Safety { get; set; }
@@ -64,6 +66,7 @@ public static class Endpoints
         api.MapPut("/config/settings", (SettingsDto d, ConfigStore store) => Guard(() =>
         {
             var before = store.Current;
+            if (d.TempRanges != null) TempBands.Validate(d.TempRanges);
             var next = store.Mutate(c =>
             {
                 if (d.Port is int port) c.Port = port;
@@ -78,6 +81,7 @@ public static class Endpoints
                 if (d.ProcessRetentionDays is int r4) c.ProcessRetentionDays = r4;
                 if (d.EventRetentionDays is int r5) c.EventRetentionDays = r5;
                 if (d.TemperatureUnit is string u) c.TemperatureUnit = u;
+                if (d.TempRanges != null) c.TempRanges = d.TempRanges;
                 if (d.Ui is { } ui) c.Ui = ui;
                 if (d.Hardware is { } hw) c.Hardware = hw;
                 if (d.Safety is { } s) c.Safety = s;
@@ -298,6 +302,12 @@ public static class Endpoints
         version = s.SensorsVersion,
         sensors = s.Sensors,
         hardware = s.Hardware,
+        tempBands = new
+        {
+            bands = TempBands.All,
+            hysteresis = TempBands.Hysteresis,
+            sensors = s.Sensors.Select(x => (x.Id, Band: TempBands.For(x))).Where(x => x.Band != null).ToDictionary(x => x.Id, x => x.Band!.Key),
+        },
         picks = new
         {
             cpuTemp = SensorPicker.CpuTemp(s.Sensors),
@@ -492,23 +502,15 @@ public static class Endpoints
         }, Json.Compact);
     }
 
-    /// <summary>0 normal, 1 warm, 2 hot — same thresholds as severity() in the web UI.</summary>
+    /// <summary>
+    /// Temperature colour level: -1 no colour (not a temperature, or a reading like "Distance to TjMax"),
+    /// 0 cool, 1 moderate, 2 hot. Bands are in <see cref="TempBands"/>.
+    /// </summary>
     private static int Severity(AppConfig cfg, SensorInfo s, float? v)
     {
-        if (v is not float c || s.Type != "Temperature") return 0;
-        double warn = 75, crit = 88;
-        if (s.HardwareType == "Cpu") { warn = 80; crit = 90; }
-        else if (s.HardwareType.StartsWith("Gpu", StringComparison.Ordinal))
-        {
-            warn = s.Name.Contains("hot", StringComparison.OrdinalIgnoreCase) || s.Name.Contains("junction", StringComparison.OrdinalIgnoreCase)
-                   || s.Name.Contains("memory", StringComparison.OrdinalIgnoreCase) ? 90 : 78;
-            crit = warn + 9;
-        }
-        else if (s.HardwareType == "Storage") { warn = 60; crit = 70; }
-        else if (s.HardwareType == "Memory") { warn = 60; crit = 75; }
+        if (v is not float c || TempBands.For(s) is not { } band) return -1;
         var rule = cfg.Alerts.FirstOrDefault(a => a.Enabled && a.SensorId == s.Id && a.Op == "above");
-        if (rule != null) { crit = rule.Threshold; warn = Math.Min(warn, rule.Threshold - 8); }
-        return c >= crit ? 2 : c >= warn ? 1 : 0;
+        return TempBands.Level(TempBands.Effective(band, cfg), s.Id, c, rule?.Threshold);
     }
 
     private static string ShortHw(string hw)

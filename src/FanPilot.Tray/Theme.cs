@@ -23,7 +23,26 @@ internal sealed record Palette(
                 Hex(0xe6e8ec), acc, Hex(0xf2a600), Hex(0xdc3c3d), Hex(0x008a17));
     }
 
-    public Color SevColor(int sev) => sev >= 2 ? Crit : sev == 1 ? Warn : Accent;
+    // Temperature colours, the same as --t-cool / --t-mod / --t-hot in css/app.css (text-safe on the panel).
+    public Color TempCool => Dark ? Hex(0x38bdf8) : Hex(0x0369a1);
+    public Color TempMod => Dark ? Hex(0xfbb315) : Hex(0xa85d00);
+    public Color TempHot => Dark ? Hex(0xf05252) : Hex(0xc62828);
+
+    /// <summary>Colour for a temperature level from the service: 0 cool, 1 moderate, 2 hot, -1 none (accent).</summary>
+    public Color TempColor(int level) => level switch { 2 => TempHot, 1 => TempMod, 0 => TempCool, _ => Accent };
+
+    // Tray icon fills. The taskbar can be light or dark whatever the app theme, so these are fixed;
+    // each keeps its digits readable (white on blue 4.1:1, dark on amber 9.6:1, white on red 4.4:1).
+    public static readonly Color IconCool = Hex(0x0284c7), IconMod = Hex(0xfbb315), IconHot = Hex(0xdc3c3d);
+
+    /// <summary>Tray icon fill and digit colour for a level; -1 (not a temperature) uses the accent colour.</summary>
+    public (Color Bg, Color Fg) IconFill(int level) => level switch
+    {
+        2 => (IconHot, Color.White),
+        1 => (IconMod, Hex(0x1a1a1a)),
+        0 => (IconCool, Color.White),
+        _ => (Accent, Color.White),
+    };
 
     public static Color Hex(int rgb) => Color.FromArgb((rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255);
 

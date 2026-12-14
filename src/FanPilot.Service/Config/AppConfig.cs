@@ -1,6 +1,13 @@
 namespace FanPilot.Service.Config;
 
 /// <summary>Persistent configuration (C:\ProgramData\FanPilot\config.json).</summary>
+/// <summary>Where a temperature turns moderate (amber) and hot (red), in °C.</summary>
+public sealed class TempRange
+{
+    public double Moderate { get; set; }
+    public double Hot { get; set; }
+}
+
 public sealed class AppConfig
 {
     public int SchemaVersion { get; set; } = 1;
@@ -23,6 +30,11 @@ public sealed class AppConfig
 
     // --- Display ---
     public string TemperatureUnit { get; set; } = "C";
+    /// <summary>
+    /// Your own temperature colour ranges (°C), by band key (cpu, gpu, drive… see Hardware/TempBands.cs).
+    /// Bands not listed here use FanPilot's defaults.
+    /// </summary>
+    public Dictionary<string, TempRange> TempRanges { get; set; } = new();
     public UiPrefs Ui { get; set; } = new();
     public Dictionary<string, SensorPref> SensorPrefs { get; set; } = new();
     /// <summary>Sensors pinned on the dashboard. Empty = automatic selection.</summary>

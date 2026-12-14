@@ -1,4 +1,4 @@
-import { S, api, sensorLabel, toU, fromU, tUnit, deltaToU, deltaFromU, bytes, dur, loadStatus, host } from '../core.js';
+import { S, api, sensorLabel, fmt, effectiveBand, toU, fromU, tUnit, deltaToU, deltaFromU, bytes, dur, loadStatus, host } from '../core.js';
 import { h, icon, clear, seg, toggle, selectEl, numInput, field, sensorPicker, toast, guard, confirmDialog } from '../ui.js';
 
 const ACCENTS = ['#3b82f6', '#06b6d4', '#14b8a6', '#22c55e', '#f59e0b', '#f97316', '#ef4444', '#ec4899', '#8b5cf6'];
@@ -21,6 +21,52 @@ function appearance() {
     setRow('Accent colour', null, sw),
     setRow('Temperature unit', 'Used everywhere, including the tray', seg([{ value: 'C', label: '°C' }, { value: 'F', label: '°F' }], c.temperatureUnit, v => put({ temperatureUnit: v }))),
     setRow('Animations', 'Spinning fans and transitions', toggle(c.ui.animations, v => put({ ui: { ...S.config.ui, animations: v } }))));
+}
+
+function tempColours() {
+  const tb = S.meta?.tempBands;
+  if (!tb?.bands?.length) return null;
+  const t = v => fmt('Temperature', v);
+  const unit = '°' + tUnit();
+  const ranges = S.config.tempRanges || {};
+  const custom = Object.keys(ranges).length > 0;
+  const save = (next, msg) => put({ tempRanges: next }, msg).catch(() => build());
+  const lo = Math.round(toU(-20)), hi = Math.round(toU(150));
+  const hd = (cls, label) => h('span', { class: 'hd' }, h('i', { class: `sw ${cls}` }), label);
+
+  const rows = tb.bands.flatMap(def => {
+    const b = effectiveBand(def);
+    let mIn, hIn;
+    const commit = () => {
+      const m = fromU(parseFloat(mIn.querySelector('input').value)), hot = fromU(parseFloat(hIn.querySelector('input').value));
+      if (!(hot >= m + 1)) { toast(`${def.name}: hot has to start above moderate.`, 'err', 5000); build(); return; }
+      const r = { moderate: Math.round(m * 10) / 10, hot: Math.round(hot * 10) / 10 };
+      const next = { ...ranges };
+      if (r.moderate === def.moderate && r.hot === def.hot) delete next[def.key]; else next[def.key] = r;
+      save(next, 'Saved');
+    };
+    mIn = numInput({ value: Math.round(toU(b.moderate)), suffix: unit, min: lo, max: hi - 1, width: '92px', onChange: commit });
+    hIn = numInput({ value: Math.round(toU(b.hot)), suffix: unit, min: lo + 1, max: hi, width: '92px', onChange: commit });
+    mIn.title = `${def.name}: moderate (amber) from this temperature`;
+    hIn.title = `${def.name}: hot (red) from this temperature`;
+    return [
+      h('div', null, h('div', null, def.name), b.custom ? h('div', { class: 'sub' }, `Default ${t(def.moderate)} / ${t(def.hot)}`) : null),
+      h('span', { class: 't-cool' }, `below ${t(b.moderate)}`),
+      mIn, hIn,
+      b.custom
+        ? h('button', { class: 'btn ghost sm', title: `Back to ${t(def.moderate)} / ${t(def.hot)}`, onclick: () => { const next = { ...ranges }; delete next[def.key]; save(next, `${def.name} reset`); } }, 'Reset')
+        : h('span'),
+    ];
+  });
+
+  return section('Temperature colours', 'Blue cool · amber moderate · red hot, on the dashboard and the tray',
+    h('div', { class: 't-legend num' },
+      h('span', { class: 'hd' }, 'Component'), hd('t-cool', 'Cool'), hd('t-mod', 'Moderate from'), hd('t-hot', 'Hot from'), h('span'),
+      rows),
+    h('div', { class: 'row wrap', style: { marginTop: '12px', alignItems: 'flex-start' } },
+      h('div', { class: 'faint grow', style: { fontSize: '12px', minWidth: '220px' } },
+        `An "above" alert rule on a sensor makes hot start at its threshold when that is lower. A colour steps back down only once the reading is ${Math.round(deltaToU(tb.hysteresis ?? 2))} ${unit} below the line, so it doesn't flicker.`),
+      custom ? h('button', { class: 'btn sm', onclick: () => save({}, 'Temperature colours reset') }, icon('refresh', 14), 'Reset all') : null));
 }
 
 function tray() {
@@ -164,7 +210,7 @@ async function renderDiag() {
 function build() {
   clear(root);
   root.append(h('div', { class: 'grid-2e' },
-    h('div', { class: 'stack' }, appearance(), tray(), safety(), access()),
+    h('div', { class: 'stack' }, appearance(), tempColours(), tray(), safety(), access()),
     h('div', { class: 'stack' }, sampling(), hardware(), diagnostics())));
 }
 

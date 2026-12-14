@@ -1,7 +1,7 @@
 // FanPilot UI toolkit: DOM builder, icons, toasts, dialogs, menus, pickers.
 // All text goes in through textContent / text nodes (sensor & process names are untrusted).
 
-import { S, fmt, value, sensorName, hwShort, isHidden } from './core.js';
+import { S, fmt, value, sensorName, hwShort, isHidden, tempClass, tempTitle } from './core.js';
 
 export function h(tag, attrs, ...children) {
   const el = document.createElement(tag);
@@ -355,3 +355,15 @@ export function stateBadge(state) {
   const [label, cls] = map[state] || [state, ''];
   return h('span', { class: `badge ${cls}` }, h('span', { class: 'dot' }), label);
 }
+
+// ------------------------------------------------------------------ temperature colours
+const T_CLASSES = ['t-cool', 't-mod', 't-hot'];
+/** Colour a temperature value (blue cool, amber moderate, red hot) and explain the band on hover. */
+export function paintTemp(el, id, lvl) {
+  el.classList.remove(...T_CLASSES);
+  const c = tempClass(lvl);
+  if (c) el.classList.add(c);
+  el.title = tempTitle(id, lvl);
+}
+/** The "Hot" badge: red alone isn't enough for colour-blind readers, so hot also gets an icon and a word. */
+export const hotBadge = lvl => (lvl === 2 ? h('span', { class: 'badge crit' }, icon('temp', 12), 'Hot') : null);

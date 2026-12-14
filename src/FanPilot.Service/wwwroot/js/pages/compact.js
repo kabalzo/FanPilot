@@ -1,6 +1,6 @@
 // Compact widget: a small always-on-top window with the essentials.
-import { S, api, value, maxOf, parts, fmt, severity, sevClass, sevLabel, controlName, host, go } from '../core.js';
-import { h, icon, clear, selectEl, guard } from '../ui.js';
+import { S, api, value, maxOf, parts, fmt, severity, controlName, host, go } from '../core.js';
+import { h, icon, clear, selectEl, guard, paintTemp, hotBadge } from '../ui.js';
 
 let root, refs = {}, fanBox, fanKey = '';
 
@@ -13,7 +13,8 @@ function big(label, id) {
     const [a, b] = parts(s?.type, v);
     n.textContent = a; u.textContent = ' ' + b;
     const sv = severity(id, v);
-    if (sev.dataset.s !== String(sv)) { sev.dataset.s = sv; clear(sev).append(sv ? h('span', { class: `badge ${sevClass(sv)}` }, icon('temp', 12), sevLabel(sv)) : ''); }
+    paintTemp(n, id, sv);
+    if (sev.dataset.s !== String(sv === 2)) { sev.dataset.s = sv === 2; clear(sev).append(hotBadge(sv) || ''); }
   } };
 }
 

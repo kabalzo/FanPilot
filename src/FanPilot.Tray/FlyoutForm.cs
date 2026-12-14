@@ -272,14 +272,16 @@ internal sealed class FlyoutForm : Form
                 foreach (var it in gr.Items)
                 {
                     int rowTop = (int)y, rowH = S(Row), mid = rowTop + rowH / 2;
-                    // sub-label (duty % for fans; Warm/Hot for temperatures)
-                    string? sub = it.Sev switch { 2 => "Hot", 1 => "Warm", _ => it.Sub };
+                    // sub-label: duty % for fans; "Hot" for hot temperatures (a word as well as red,
+                    // for colour-blind readers). Cool and moderate show only as colour.
+                    bool temp = it.Type == "Temperature";
+                    string? sub = temp && it.Sev == 2 ? "Hot" : it.Sub;
                     int subW = 0;
                     if (sub != null)
                     {
                         subW = TextRenderer.MeasureText(g, sub, _small, Size.Empty, TextFormatFlags.NoPadding).Width;
                         int sx = barX - S(8) - subW;
-                        if (it.Sev > 0) { Dot(g, sx - S(7), mid, _p.SevColor(it.Sev)); subW += S(10); }
+                        if (temp && it.Sev == 2) { Dot(g, sx - S(7), mid, _p.TempHot); subW += S(10); }
                         TextRenderer.DrawText(g, sub, _small, new Point(sx, mid - S(7)), _p.Text2, TextFormatFlags.NoPadding);
                     }
                     TextRenderer.DrawText(g, it.Label, _body, new Rectangle(pad, rowTop, barX - pad - S(12) - subW, rowH), _p.Text, TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis | TextFormatFlags.VerticalCenter);
@@ -292,10 +294,11 @@ internal sealed class FlyoutForm : Form
                     {
                         float fw = Math.Max(bh, (float)(barW * Math.Clamp(pct, 0, 100) / 100));
                         using var fill = IconRenderer.RoundRect(new RectangleF(barX, mid - bh / 2, fw, bh), bh / 2);
-                        using var fb = new SolidBrush(it.Type == "Temperature" ? _p.SevColor(it.Sev) : _p.Accent);
+                        using var fb = new SolidBrush(temp ? _p.TempColor(it.Sev) : _p.Accent);
                         g.FillPath(fb, fill);
                     }
-                    TextRenderer.DrawText(g, it.Text, _bold, new Rectangle(valX, rowTop, valW, rowH), _p.Text, TextFormatFlags.NoPadding | TextFormatFlags.Right | TextFormatFlags.VerticalCenter);
+                    var valColor = temp && it.Sev >= 0 ? _p.TempColor(it.Sev) : _p.Text;
+                    TextRenderer.DrawText(g, it.Text, _bold, new Rectangle(valX, rowTop, valW, rowH), valColor, TextFormatFlags.NoPadding | TextFormatFlags.Right | TextFormatFlags.VerticalCenter);
                     y += rowH;
                 }
             }

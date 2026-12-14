@@ -35,6 +35,8 @@
   --shadow: 0 10px 40px rgba(0, 0, 0, .5);
   --good-text: #53c556;
   --on-accent: #fff;
+  /* temperature colours (text-safe on every surface: contrast 5.1–9.8) */
+  --t-cool: #38bdf8; --t-mod: #fbb315; --t-hot: #f05252;
   --s1: #338ced; --s2: #e76624; --s3: #00a888; --s4: #d28e05;
   --s5: #e24d8b; --s6: #0aac23; --s7: #9887ef; --s8: #eb6263;
 }
@@ -56,6 +58,8 @@
   --shadow: 0 10px 40px rgba(20, 24, 33, .16);
   --good-text: #006c10;
   --on-accent: #fff;
+  /* temperature colours (text-safe on every surface: contrast 5.0–5.9) */
+  --t-cool: #0369a1; --t-mod: #a85d00; --t-hot: #c62828;
   --s1: #257de0; --s2: #f47230; --s3: #00b894; --s4: #f2a600;
   --s5: #ee7fac; --s6: #008a17; --s7: #6a4ce2; --s8: #ec4647;
 }
@@ -133,7 +137,7 @@ a:hover { text-decoration: underline; }
 }
 .topbar h1 { font: 600 18px var(--font-display); margin: 0; white-space: nowrap; }
 .topbar .spacer { flex: 1; }
-.page { flex: 1; overflow: auto; padding: 18px 20px 28px; scroll-behavior: smooth; }
+.page { flex: 1; overflow: auto; padding: 18px 20px 28px; scroll-behavior: smooth; scrollbar-gutter: stable; }
 .page-inner { max-width: 1680px; margin: 0 auto; display: grid; gap: 16px; }
 .banners { display: grid; gap: 8px; padding: 0 20px; }
 .banners:not(:empty) { padding-top: 12px; }
@@ -288,7 +292,7 @@ input[type=range]:disabled { opacity: .45; cursor: default; }
 /* ------------------------------------------------------------------ tiles & meters */
 
 .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 16px; }
-.tile { position: relative; display: grid; gap: 6px; cursor: pointer; transition: border-color .15s, transform .15s var(--ease); }
+.tile { position: relative; display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; cursor: pointer; transition: border-color .15s, transform .15s var(--ease); }
 .tile:hover { border-color: var(--border-strong); }
 .tile .t-label { display: flex; align-items: center; gap: 8px; color: var(--text-2); font-size: 13px; }
 .tile .t-label svg { color: var(--text-3); }
@@ -297,12 +301,27 @@ input[type=range]:disabled { opacity: .45; cursor: default; }
 .tile .t-value small { font: 500 15px var(--font); color: var(--text-2); letter-spacing: 0; }
 .tile.hero .t-value { font-size: 52px; letter-spacing: -1px; }
 .tile .t-sev { margin-left: 8px; align-self: center; }
-.tile .t-meta { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 12.5px; color: var(--text-2); }
-.tile .t-meta b { color: var(--text); font-weight: 600; }
+/* Temperature colours */
+.t-cool { color: var(--t-cool); }
+.t-mod { color: var(--t-mod); }
+.t-hot { color: var(--t-hot); }
+.t-legend { display: grid; grid-template-columns: minmax(120px, 1fr) minmax(80px, auto) auto auto minmax(52px, auto); gap: 8px 14px; align-items: center; font-size: 13px; }
+.t-legend .hd { color: var(--text-3); font-size: 12px; white-space: nowrap; }
+.t-legend .sub { color: var(--text-3); font-size: 11.5px; }
+.t-legend .sw { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; vertical-align: 1px; background: currentColor; }
+/* Stats in equal columns, label above value: a reading that gets wider can't re-wrap the tile. */
+.tile .t-stats { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 10px; }
+.tile .t-stats > div { display: grid; min-width: 0; }
+.tile .t-stats span, .tile .t-stats b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tile .t-stats span { font-size: 11.5px; color: var(--text-3); }
+.tile .t-stats b { font-size: 13px; font-weight: 600; }
 .tile canvas.spark { width: 100%; height: 34px; display: block; }
-.tile .t-list { display: grid; gap: 7px; margin-top: 2px; }
-.tile .t-list .r { display: flex; align-items: center; gap: 8px; font-size: 13px; }
-.tile .t-list .r b { margin-left: auto; font-weight: 600; }
+.tile .t-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 7px; margin-top: 2px; }
+/* min-height fits a "Hot" badge, so one showing up doesn't make the row (and the tile row) taller */
+.tile .t-list .r { display: flex; align-items: center; gap: 8px; font-size: 13px; min-height: 22px; }
+.tile .t-list .r b { margin-left: auto; font-weight: 600; white-space: nowrap; }
+.tile .t-list .r .dot { width: 8px; height: 8px; border-radius: 50%; flex: none; }
+.tile .t-list .r .faint { min-width: 0; font-size: 12px; }
 
 .meter { height: 6px; border-radius: 6px; background: var(--accent-track); overflow: hidden; }
 .meter > i { display: block; height: 100%; border-radius: 6px; background: var(--accent); width: 0; transition: width .6s var(--ease), background .3s; }
@@ -311,6 +330,9 @@ input[type=range]:disabled { opacity: .45; cursor: default; }
 .meter.crit { background: color-mix(in srgb, var(--crit) 22%, var(--surface-3)); }
 .meter.crit > i { background: var(--crit); }
 .meter.thin { height: 4px; }
+/* Shares of a whole (power per device), one coloured segment each */
+.meter.split { display: flex; gap: 2px; background: var(--surface-3); }
+.meter.split > i { border-radius: 0; flex: none; }
 
 /* ------------------------------------------------------------------ fans */
 
@@ -371,7 +393,7 @@ input[type=range]:disabled { opacity: .45; cursor: default; }
 .legend .li { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
 .legend .li .key { width: 14px; height: 2px; border-radius: 2px; }
 .legend .li.off { opacity: .4; }
-.legend .li b { color: var(--text); font-weight: 600; font-variant-numeric: tabular-nums; }
+.legend .li b { color: var(--text); font-weight: 600; font-variant-numeric: tabular-nums; display: inline-block; min-width: var(--legend-v, 0); text-align: right; }
 .chart-group { display: grid; gap: 8px; }
 .chart-group + .chart-group { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border); }
 .chart-group .cg-h { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
@@ -391,7 +413,8 @@ input[type=range]:disabled { opacity: .45; cursor: default; }
 .table td.num, .table td.r { font-variant-numeric: tabular-nums; white-space: nowrap; }
 .table .sub { color: var(--text-3); font-size: 11.5px; }
 
-.proc { display: flex; align-items: center; gap: 10px; min-width: 0; }
+/* Same height with or without a description line, so a list of processes doesn't change height as it updates */
+.proc { display: flex; align-items: center; gap: 10px; min-width: 0; min-height: 36px; }
 .proc img, .proc .avatar { width: 22px; height: 22px; flex: none; border-radius: 5px; }
 .proc .avatar { display: grid; place-items: center; background: var(--surface-3); color: var(--text-2); font-size: 11px; font-weight: 700; text-transform: uppercase; }
 .proc .pn { min-width: 0; }
@@ -466,7 +489,7 @@ input[type=range]:disabled { opacity: .45; cursor: default; }
 .ev.info svg { color: var(--accent); }
 .ev.warning svg { color: var(--warn); }
 .ev.critical svg { color: var(--crit); }
-.ev time { color: var(--text-3); font-size: 12px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.ev time { color: var(--text-3); font-size: 12px; white-space: nowrap; font-variant-numeric: tabular-nums; min-width: 5.2em; text-align: right; }
 
 .swatches { display: flex; gap: 8px; flex-wrap: wrap; }
 .swatch { width: 26px; height: 26px; border-radius: 50%; border: 2px solid transparent; cursor: pointer; box-shadow: inset 0 0 0 2px var(--surface-1); }

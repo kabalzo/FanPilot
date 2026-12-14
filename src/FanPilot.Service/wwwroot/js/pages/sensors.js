@@ -1,5 +1,5 @@
-import { S, api, value, minOf, maxOf, fmt, sensorName, isHidden, unitGroup, liveSeries, seedHistory, go, debounce } from '../core.js';
-import { h, icon, clear, hwIcon, menu, toggle, promptDialog, guard, toast } from '../ui.js';
+import { S, api, value, minOf, maxOf, fmt, severity, sensorName, isHidden, unitGroup, liveSeries, seedHistory, go, debounce } from '../core.js';
+import { h, icon, clear, hwIcon, menu, toggle, promptDialog, guard, toast, paintTemp } from '../ui.js';
 import { sparkline } from '../charts.js';
 
 const TYPE_CHIPS = [
@@ -83,7 +83,9 @@ function sensorRow(s) {
 
 function updateRow(r) {
   if (!r) return;
-  r.v.textContent = fmt(r.s.type, value(r.s.id));
+  const v = value(r.s.id);
+  r.v.textContent = fmt(r.s.type, v);
+  if (r.s.type === 'Temperature') paintTemp(r.v, r.s.id, severity(r.s.id, v));
   r.mn.textContent = fmt(r.s.type, minOf(r.s.id));
   r.mx.textContent = fmt(r.s.type, maxOf(r.s.id));
 }

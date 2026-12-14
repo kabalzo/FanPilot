@@ -1,24 +1,29 @@
-import { S, api, value, maxOf, minOf, parts, fmt, sensorLabel, hwShort, severity, sevClass, sevLabel, liveSeries, seedHistory, axisFormatter, ago, go, controlName, fmtTime, clamp } from '../core.js';
-import { h, icon, clear, procCell, stateBadge, seg } from '../ui.js';
-import { TimeChart, sparkline, seriesColor } from '../charts.js';
+import { S, api, value, maxOf, minOf, parts, fmt, sensorLabel, hwShort, severity, liveSeries, seedHistory, axisFormatter, ago, go, controlName, fmtTime, clamp } from '../core.js';
+import { h, icon, clear, procCell, stateBadge, seg, paintTemp, hotBadge } from '../ui.js';
+import { TimeChart, sparkline, seriesColor, cssVar } from '../charts.js';
 
 const WINDOW = 600; // seconds shown in the live views
-let root, tiles = [], chart, chartMode = localStorage.getItem('fp.ov.mode') || 'temp', legendEl, fanList, fanEls = new Map(), fanKey = '', procBody, procSort = 'cpu', procTimer, evList, evTimer, pinnedEl, pinnedRows = [];
+let root, tiles = [], tilesEl, tilesRo, chart, chartMode = localStorage.getItem('fp.ov.mode') || 'temp', legendEl, fanList, fanEls = new Map(), fanKey = '', procBody, procSort = 'cpu', procTimer, evList, evTimer, pinnedEl, pinnedRows = [];
 
-function sevBadge(sev) {
-  return sev ? h('span', { class: `badge ${sevClass(sev)} t-sev` }, icon('temp', 12), sevLabel(sev)) : null;
-}
+// Nothing on this page may change size because a reading changed (9.9 W → 10 W, a "Hot" badge, a
+// process with a description): on a narrow screen that re-wraps text, a whole row of cards grows,
+// and it shrinks back a second later. Sizes come from the window width and fixed slots instead.
 
 // ------------------------------------------------------------------ tiles
+/** A row of small stats (label above value) in equal columns, so values never re-wrap the tile. */
+function statRow(items) {
+  return h('div', { class: 't-stats num' }, items.map(m => h('div', null, h('span', null, m.label), m.b)));
+}
+
 function sensorTile({ id, label, ic, hero = false, meta = [] }) {
   const s = S.byId.get(id);
-  const num = h('span'), unit = h('small'), sevSlot = h('span');
+  const num = h('span'), unit = h('small'), sevSlot = h('span', { class: 't-sev' });
   const metaEls = meta.filter(m => m.id === 'max' || (m.id && S.byId.has(m.id))).map(m => ({ ...m, b: h('b') }));
   const spark = h('canvas', { class: 'spark' });
   const el = h('div', { class: `card tile${hero ? ' hero' : ''}`, title: 'Open history', onclick: () => go('history', { ids: id, range: '6h' }) },
     h('div', { class: 't-label' }, icon(ic, 16), label, h('span', { class: 't-hw ellipsis' }, hwShort(s?.hardwareName))),
     h('div', { class: 't-value num' }, num, unit, sevSlot),
-    metaEls.length ? h('div', { class: 't-meta num' }, metaEls.map(m => h('span', null, m.label + ' ', m.b))) : null,
+    metaEls.length ? statRow(metaEls) : null,
     spark);
   return {
     el,
@@ -27,9 +32,14 @@ function sensorTile({ id, label, ic, hero = false, meta = [] }) {
       const [n, u] = parts(s.type, v);
       num.textContent = n;
       unit.textContent = u;
-      const sev = s.type === 'Temperature' ? severity(id, v) : 0;
-      if (sevSlot.dataset.sev !== String(sev)) { clear(sevSlot).append(sevBadge(sev) || ''); sevSlot.dataset.sev = sev; }
-      for (const m of metaEls) m.b.textContent = m.id === 'max' ? fmt(s.type, maxOf(id)) : fmt(S.byId.get(m.id).type, value(m.id));
+      const sev = severity(id, v);
+      paintTemp(num, id, sev);
+      if (sevSlot.dataset.sev !== String(sev === 2)) { clear(sevSlot).append(hotBadge(sev) || ''); sevSlot.dataset.sev = sev === 2; }
+      for (const m of metaEls) {
+        const mid = m.id === 'max' ? id : m.id, mv = m.id === 'max' ? maxOf(id) : value(m.id);
+        m.b.textContent = fmt(S.byId.get(mid).type, mv);
+        paintTemp(m.b, mid, severity(mid, mv, m.id !== 'max'));
+      }
       sparkline(spark, liveSeries(id, WINDOW).v);
     },
   };
@@ -39,11 +49,12 @@ function memoryTile() {
   const p = S.picks;
   if (!p.memLoad) return null;
   const num = h('span'), meter = h('i'), used = h('b'), avail = h('b');
+  const stats = [p.memUsed && { label: 'Used', b: used }, p.memAvail && { label: 'Free', b: avail }].filter(Boolean);
   const el = h('div', { class: 'card tile', onclick: () => go('history', { ids: p.memLoad, range: '6h' }) },
     h('div', { class: 't-label' }, icon('memory', 16), 'Memory'),
     h('div', { class: 't-value num' }, num, h('small', null, '% used')),
     h('div', { class: 'meter' }, meter),
-    h('div', { class: 't-meta num' }, p.memUsed ? h('span', null, 'Used ', used) : null, p.memAvail ? h('span', null, 'Free ', avail) : null));
+    stats.length ? statRow(stats) : null);
   return {
     el,
     update() {
@@ -53,6 +64,85 @@ function memoryTile() {
       meter.parentElement.className = 'meter' + (v >= 90 ? ' crit' : v >= 80 ? ' warn' : '');
       if (p.memUsed) used.textContent = fmt('Data', value(p.memUsed));
       if (p.memAvail) avail.textContent = fmt('Data', value(p.memAvail));
+    },
+  };
+}
+
+// Integrated GPUs draw from the CPU package, so adding them would count those watts twice.
+const isIntegratedGpu = hw => (hw.type === 'GpuIntel' && !/\bArc\b/i.test(hw.name))
+  || (hw.type === 'GpuAmd' && /Radeon(\(TM\))?( Vega \d+| \d+M)? Graphics$/i.test(hw.name.trim()));
+
+/**
+ * One power reading per device that stands for the whole device (CPU package, GPU board power),
+ * so they can be added up; parts of a device (per core, per rail) are left out. A power supply
+ * that reports its total output measures the whole PC, so when there is one it gives the total.
+ */
+function powerSources() {
+  const p = S.picks, groups = new Map();
+  for (const s of S.sensors) {
+    if (s.type !== 'Power') continue;
+    if (!groups.has(s.hardwareId)) groups.set(s.hardwareId, []);
+    groups.get(s.hardwareId).push(s);
+  }
+  const named = (list, ...names) => {
+    for (const n of names) { const hit = list.find(s => s.name.toLowerCase() === n); if (hit) return hit; }
+    for (const n of names) { const hit = list.find(s => s.name.toLowerCase().includes(n)); if (hit) return hit; }
+    return list.length === 1 ? list[0] : null;
+  };
+  const devices = [];
+  let psu = null;
+  for (const [hwId, list] of groups) {
+    const hw = S.hwById.get(hwId);
+    if (!hw) continue;
+    if (hw.type === 'Psu') { psu ||= list.find(s => /total|output/i.test(s.name)) || null; continue; }
+    const cpu = hw.type === 'Cpu';
+    if (!cpu && !(hw.type.startsWith('Gpu') && !isIntegratedGpu(hw))) continue;
+    // The tiles' own picks first, so the CPU and GPU tiles and this one show the same reading.
+    const pick = list.find(s => s.id === p.cpuPower || s.id === p.gpuPower)
+      || (cpu ? named(list, 'package', 'cpu package') : named(list, 'gpu package', 'gpu power', 'gpu total', 'total', 'board power', 'package'));
+    if (pick) devices.push({ id: pick.id, kind: cpu ? 'CPU' : 'GPU', hw: hw.name });
+  }
+  devices.sort((a, b) => (a.kind === b.kind ? 0 : a.kind === 'CPU' ? -1 : 1));
+  for (const kind of ['CPU', 'GPU']) {
+    const same = devices.filter(d => d.kind === kind);
+    if (same.length > 1) same.forEach((d, i) => { d.kind += ' ' + (i + 1); });
+  }
+  return { devices, psu: psu?.id || null };
+}
+
+function powerTile() {
+  const { devices, psu } = powerSources();
+  if (!devices.length && !psu) return null;
+  const num = h('span'), bar = h('div', { class: 'meter split' });
+  const rows = devices.map((d, i) => ({ ...d, color: seriesColor(i), b: h('b', { class: 'num' }) }));
+  // With a PSU total, what the CPU and GPU don't account for is the rest of the PC.
+  if (psu) rows.push({ id: null, kind: 'Rest of PC', hw: 'Board, drives, fans and PSU losses', color: cssVar('--axis'), b: h('b', { class: 'num' }) });
+  for (const r of rows) { r.seg = h('i', { style: { background: r.color } }); bar.append(r.seg); }
+  const covers = devices.map(d => d.kind).join(' + ');
+  const ids = [psu, ...devices.map(d => d.id)].filter(Boolean);
+  const el = h('div', {
+    class: 'card tile',
+    title: psu ? 'Total from the power supply' : `Total of ${covers}. The motherboard, drives, fans and power-supply losses aren't measured, so the PC draws more at the wall.`,
+    onclick: () => go('history', { ids: ids.join(','), range: '6h' }),
+  },
+    h('div', { class: 't-label' }, icon('bolt', 16), 'Power', h('span', { class: 't-hw ellipsis' }, psu ? 'Power supply' : covers)),
+    h('div', { class: 't-value num' }, num, h('small', null, 'W')),
+    bar,
+    h('div', { class: 't-list' }, rows.map(r => h('div', { class: 'r', title: r.hw },
+      h('i', { class: 'dot', style: { background: r.color } }), h('span', null, r.kind), h('span', { class: 'faint ellipsis' }, r.id ? hwShort(r.hw) : ''), r.b))));
+  return {
+    el,
+    update() {
+      const vals = devices.map(d => value(d.id));
+      const known = vals.filter(v => v != null);
+      const sum = known.reduce((a, v) => a + v, 0);
+      const total = psu ? value(psu) : known.length ? sum : null;
+      if (psu) vals.push(total != null ? Math.max(0, total - sum) : null);
+      num.textContent = parts('Power', total)[0];
+      rows.forEach((r, i) => {
+        r.b.textContent = fmt('Power', vals[i]);
+        r.seg.style.width = (total > 0 && vals[i] != null ? clamp(vals[i] / total * 100, 0, 100) : 0) + '%';
+      });
     },
   };
 }
@@ -71,7 +161,8 @@ function listTile(title, ic, ids) {
         const v = value(r.id);
         r.b.textContent = fmt(S.byId.get(r.id).type, v);
         const sev = severity(r.id, v);
-        if (r.sev.dataset.sev !== String(sev)) { clear(r.sev).append(sev ? h('span', { class: `badge ${sevClass(sev)}` }, icon('temp', 12), sevLabel(sev)) : ''); r.sev.dataset.sev = sev; }
+        paintTemp(r.b, r.id, sev);
+        if (r.sev.dataset.sev !== String(sev === 2)) { clear(r.sev).append(hotBadge(sev) || ''); r.sev.dataset.sev = sev === 2; }
       }
     },
   };
@@ -110,6 +201,8 @@ function buildChart(host) {
   renderLegend(ids);
   updateChart();
 }
+// The widest reading each chart mode shows, so every legend value gets a slot that fits it.
+const LEGEND_WIDEST = { temp: () => fmt('Temperature', 100), load: () => fmt('Load', 100), power: () => fmt('Power', 888), fans: () => fmt('Fan', 8888) };
 function renderLegend(ids) {
   clear(legendEl);
   ids.forEach((id, i) => {
@@ -118,6 +211,15 @@ function renderLegend(ids) {
     li.addEventListener('click', () => { chart.toggleSeries(id); li.classList.toggle('off'); });
     legendEl.append(li);
   });
+  // Fixed-width values: otherwise 999 → 1,001 RPM re-wraps the legend and the card jumps.
+  const b = legendEl.querySelector('.li b');
+  legendEl.style.removeProperty('--legend-v');
+  if (b) {
+    b.textContent = LEGEND_WIDEST[chartMode]();
+    const w = b.getBoundingClientRect().width;
+    if (w) legendEl.style.setProperty('--legend-v', Math.ceil(w) + 'px');
+    b.textContent = '';
+  }
 }
 function updateChart() {
   if (!chart) return;
@@ -258,6 +360,24 @@ function updatePinned() {
   }
 }
 
+// ------------------------------------------------------------------ tile grid
+// As many tiles per row as fit, with the rows balanced (5 tiles: 3 + 2, not 4 + 1) and a short last
+// row stretched to the full width. Depends only on the width, never on what the tiles show.
+const TILE_MIN = 200, TILE_GAP = 16;
+const gcd = (a, b) => (b ? gcd(b, a % b) : a);
+function layoutTiles() {
+  const n = tilesEl?.children.length, w = tilesEl?.clientWidth;
+  if (!n || !w) return;
+  const fit = clamp(Math.floor((w + TILE_GAP) / (TILE_MIN + TILE_GAP)), 1, n);
+  const rows = Math.ceil(n / fit), per = Math.ceil(n / rows), last = n - per * (rows - 1);
+  const cols = per * last / gcd(per, last);
+  const key = `${cols}/${per}/${last}`;
+  if (tilesEl.dataset.layout === key) return;
+  tilesEl.dataset.layout = key;
+  tilesEl.style.gridTemplateColumns = `repeat(${cols}, minmax(0, 1fr))`;
+  [...tilesEl.children].forEach((t, i) => { t.style.gridColumn = `span ${i < per * (rows - 1) ? cols / per : cols / last}`; });
+}
+
 // ------------------------------------------------------------------ page
 function build() {
   const p = S.picks;
@@ -265,6 +385,8 @@ function build() {
   tiles = [];
   if (p.cpuTemp) tiles.push(sensorTile({ id: p.cpuTemp, label: 'CPU', ic: 'cpu', hero: true, meta: [{ label: 'Load', id: p.cpuLoad }, { label: 'Power', id: p.cpuPower }, { label: 'Peak', id: 'max' }] }));
   if (p.gpuTemp) tiles.push(sensorTile({ id: p.gpuTemp, label: 'GPU', ic: 'gpu', meta: [{ label: 'Hot spot', id: p.gpuHotSpot }, { label: 'Load', id: p.gpuLoad }, { label: 'Power', id: p.gpuPower }] }));
+  const power = powerTile();
+  if (power) tiles.push(power);
   const other = listTile('System temperatures', 'temp', p.otherTemps || []);
   if (other) tiles.push(other);
   const mem = memoryTile();
@@ -295,8 +417,12 @@ function build() {
 
   pinnedEl = h('div', { class: 'card', hidden: true });
 
+  tilesEl = h('div', { class: 'tiles' }, tiles.map(t => t.el));
+  tilesRo?.disconnect();
+  tilesRo = new ResizeObserver(layoutTiles);
+  tilesRo.observe(tilesEl);
   root.append(
-    h('div', { class: 'tiles' }, tiles.map(t => t.el)),
+    tilesEl,
     h('div', { class: 'grid-2' },
       h('div', { class: 'stack' }, chartCard, pinnedEl, procCard),
       h('div', { class: 'stack' }, fansCard, evCard)));
@@ -322,7 +448,7 @@ export default {
     procTimer = setInterval(loadProcs, 5000);
     evTimer = setInterval(loadEvents, 15000);
   },
-  unmount() { clearInterval(procTimer); clearInterval(evTimer); chart?.destroy(); chart = null; },
+  unmount() { clearInterval(procTimer); clearInterval(evTimer); chart?.destroy(); chart = null; tilesRo?.disconnect(); tilesRo = null; },
   tick,
   meta() { build(); },
   config() { renderPinned(); renderLegend(chartSeries()); updateChart(); },

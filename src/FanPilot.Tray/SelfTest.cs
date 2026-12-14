@@ -14,7 +14,7 @@ internal static class SelfTest
         var p = Palette.For("dark", "#3b82f6");
 
         // 1. tray icons at 16, 20, 24 and 32 px, scaled up 8x for viewing
-        var cases = new (string text, int sev)[] { ("67", 0), ("83", 1), ("95", 2), ("100", 2), ("1.2", 0), ("8", 0) };
+        var cases = new (string text, int sev)[] { ("42", 0), ("67", 1), ("85", 2), ("100", 2), ("1.2", -1), ("8", -1) };
         int[] sizes = [16, 20, 24, 32];
         using (var sheet = new Bitmap(cases.Length * 300, sizes.Length * 280))
         using (var g = Graphics.FromImage(sheet))
@@ -26,8 +26,7 @@ internal static class SelfTest
                 for (int j = 0; j < sizes.Length; j++)
                 {
                     var (text, sev) = cases[i];
-                    var bg = sev >= 2 ? p.Crit : sev == 1 ? p.Warn : p.Accent;
-                    var fg = sev == 1 ? Palette.Hex(0x1a1a1a) : Color.White;
+                    var (bg, fg) = p.IconFill(sev);
                     var h = IconRenderer.Render(text, bg, fg, sizes[j]);
                     using (var ico = Icon.FromHandle(h))
                     using (var bmp = ico.ToBitmap())

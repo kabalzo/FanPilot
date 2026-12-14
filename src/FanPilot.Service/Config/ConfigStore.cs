@@ -113,6 +113,7 @@ public sealed class ConfigStore
         c.Safety.CpuCritical = Clamp(c.Safety.CpuCritical, 60, 115);
         c.Safety.GpuCritical = Clamp(c.Safety.GpuCritical, 60, 115);
         c.Safety.ReleaseDelta = Clamp(c.Safety.ReleaseDelta, 1, 30);
+        c.TempRanges = Hardware.TempBands.Normalize(c.TempRanges);
         c.SensorPrefs ??= new();
         c.ControlMeta ??= new();
         c.DashboardSensors ??= new();

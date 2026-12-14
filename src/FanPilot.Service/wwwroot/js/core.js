@@ -277,22 +277,60 @@ export const unitGroup = type => ({
   Factor: 'Factors', Flow: 'Flow', Frequency: 'Frequency', Energy: 'Energy', Timing: 'Timings',
 }[type] || type);
 
-/** Severity for a temperature: 0 ok, 1 warm, 2 hot. Thresholds depend on the component. */
-export function severity(id, c) {
-  if (c == null) return 0;
-  const s = S.byId.get(id);
-  const t = s?.hardwareType || '';
-  let warn = 75, crit = 88;
-  if (t === 'Cpu') { warn = 80; crit = 90; }
-  else if (t.startsWith('Gpu')) { warn = /hot ?spot|junction|memory/i.test(s.name) ? 90 : 78; crit = warn + 9; }
-  else if (t === 'Storage') { warn = 60; crit = 70; }
-  else if (t === 'Memory') { warn = 60; crit = 75; }
-  const rule = S.config?.alerts?.find(a => a.enabled && a.sensorId === id && a.op === 'above');
-  if (rule) { crit = rule.threshold; warn = Math.min(warn, rule.threshold - 8); }
-  return c >= crit ? 2 : c >= warn ? 1 : 0;
+// ------------------------------------------------------------------ temperature colours
+// Default bands (cool / moderate / hot per kind of component) and each sensor's band come from the
+// service in /api/meta; the user's own ranges (Settings) are in config.tempRanges. The tray gets
+// levels computed by the service with the same rules, so the dashboard and the tray always agree.
+const lastLevel = new Map();
+
+/** Default band by key ({ key, name, moderate, hot }), or null. */
+export const defaultBand = key => S.meta?.tempBands?.bands.find(b => b.key === key) || null;
+/** A band with the user's range applied ({ key, name, moderate, hot, custom }). */
+export function effectiveBand(b) {
+  const r = b && S.config?.tempRanges?.[b.key];
+  return r ? { ...b, moderate: r.moderate, hot: r.hot, custom: true } : b;
 }
-export const sevClass = sev => (sev === 2 ? 'crit' : sev === 1 ? 'warn' : '');
-export const sevLabel = sev => (sev === 2 ? 'Hot' : sev === 1 ? 'Warm' : '');
+/** The colour band of a temperature sensor, with the user's range applied, or null. */
+export function tempBand(id) {
+  const key = S.meta?.tempBands?.sensors?.[id];
+  return key ? effectiveBand(defaultBand(key)) : null;
+}
+
+/**
+ * Temperature level: -1 no colour, 0 cool, 1 moderate, 2 hot. An "above" alert rule can only make
+ * hot start sooner. Live readings (sticky) step down only a couple of degrees below a threshold,
+ * so a value at a boundary doesn't flicker; pass sticky=false for one-off values such as a peak.
+ */
+export function severity(id, c, sticky = true) {
+  const L = c == null ? null : tempLimits(id);
+  if (!L) return -1;
+  const { moderate, hot } = L;
+  let level = c >= hot ? 2 : c >= moderate ? 1 : 0;
+  if (sticky) {
+    const prev = lastLevel.get(id);
+    if (prev > level && c > (prev === 2 ? hot : moderate) - (S.meta.tempBands.hysteresis ?? 2)) level = prev;
+    lastLevel.set(id, level);
+  }
+  return level;
+}
+/** A sensor's band with the thresholds that apply to it ({ name, moderate, hot }), or null. */
+export function tempLimits(id) {
+  const b = tempBand(id);
+  if (!b) return null;
+  const rule = S.config?.alerts?.find(a => a.enabled && a.sensorId === id && a.op === 'above');
+  const hot = rule ? Math.min(b.hot, rule.threshold) : b.hot;
+  return { name: b.name, moderate: hot < b.hot ? Math.min(b.moderate, hot - 5) : b.moderate, hot };
+}
+/** Tooltip for a coloured temperature, e.g. "Moderate. CPU: cool below 60 °C, moderate 60–80 °C, hot from 80 °C". */
+export function tempTitle(id, lvl) {
+  const L = lvl < 0 ? null : tempLimits(id);
+  if (!L) return '';
+  const t = v => fmt('Temperature', v);
+  return `${sevLabel(lvl)}. ${L.name}: cool below ${t(L.moderate)}, moderate ${t(L.moderate)}–${t(L.hot)}, hot from ${t(L.hot)}`;
+}
+/** CSS class that colours a temperature value. */
+export const tempClass = lvl => (lvl === 2 ? 't-hot' : lvl === 1 ? 't-mod' : lvl === 0 ? 't-cool' : '');
+export const sevLabel = lvl => (lvl === 2 ? 'Hot' : lvl === 1 ? 'Moderate' : lvl === 0 ? 'Cool' : '');
 
 // ------------------------------------------------------------------ theme
 export function applyTheme() {

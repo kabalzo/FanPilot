@@ -114,8 +114,8 @@ internal sealed class TrayContext : ApplicationContext
         }
         var p = Pal();
         int sev = s.Safety?.Active == true ? 2 : s.Icon.Sev;
-        var bg = sev >= 2 ? p.Crit : sev == 1 ? p.Warn : p.Accent;
-        var fg = sev == 1 ? Palette.Hex(0x1a1a1a) : Color.White;
+        // Temperatures: blue cool, amber moderate, red hot. Other sensors on the icon use the accent colour.
+        var (bg, fg) = p.IconFill(sev);
         int size = SystemInformation.SmallIconSize.Width;
         string iconKey = $"{s.Icon.Text}|{bg.ToArgb()}|{size}";
         string tipText = BuildTip(s);

@@ -103,10 +103,36 @@ The uninstaller can also be run directly:
 | Double-click | Open the dashboard |
 | Right-click | Window layouts, switch profile, Boost (full speed for 5/15/60 min), pause fan control, restart service, start with Windows |
 
-The icon shows the CPU temperature by default. It turns amber at *warm* and red at *hot*.
-The thresholds come from your alert rules when you have them. You can choose any sensor
-for the icon, and which sensors the panel lists, in **Settings → Tray**, or with
-**Show in tray** on any sensor in **Sensors**.
+The icon shows the CPU temperature by default. You can choose any sensor for the icon, and
+which sensors the panel lists, in **Settings → Tray**, or with **Show in tray** on any sensor in
+**Sensors**.
+
+### Temperature colours
+Temperatures are coloured the same way on the dashboard, the tray icon and the tray panel:
+**blue** when cool, **amber** when moderate and **red** when hot. Hot readings also get a
+**Hot** label, so the warning doesn't depend on colour alone. The default ranges follow common
+guidance for each kind of part:
+
+| Component | Cool | Moderate | Hot |
+|---|---|---|---|
+| CPU | below 60 °C | 60–80 °C | 80 °C and up |
+| GPU core | below 60 °C | 60–80 °C | 80 °C and up |
+| GPU hot spot / junction | below 70 °C | 70–90 °C | 90 °C and up |
+| GPU memory | below 70 °C | 70–95 °C | 95 °C and up |
+| VRM / MOSFETs | below 60 °C | 60–90 °C | 90 °C and up |
+| Chipset | below 60 °C | 60–80 °C | 80 °C and up |
+| SSDs and drives | below 50 °C | 50–70 °C | 70 °C and up |
+| Memory (RAM) | below 50 °C | 50–70 °C | 70 °C and up |
+| Liquid coolant | below 35 °C | 35–45 °C | 45 °C and up |
+| Battery | below 35 °C | 35–45 °C | 45 °C and up |
+| Motherboard and other | below 45 °C | 45–60 °C | 60 °C and up |
+
+Change any of them in **Settings → Temperature colours** (in °C or °F). **Reset** puts one
+back, **Reset all** puts all of them back. A few other rules apply:
+* An "above" alert rule on a sensor makes hot start at its threshold when that is lower.
+* A colour steps back down only 2 °C below a threshold, so a reading at a boundary doesn't flicker.
+* Values that aren't readings, such as a drive's *Critical Temperature* limit or Intel's
+  *Distance to TjMax*, aren't coloured.
 
 ### Window layouts
 Use the buttons in the top bar or the tray menu: **left half, right half, full screen
@@ -121,7 +147,15 @@ FanPilot.exe --exit
 ```
 
 ### Pages
-* **Overview**: CPU/GPU/system temperatures, memory, a 10-minute live chart (temperatures, load, fans, power), every fan and pump with RPM and duty, pinned sensors, top processes and recent events.
+* **Overview**:
+  * Tiles for the CPU, GPU, power, system temperatures and memory.
+    * **Power** shows the total in watts with a bar and a row for each device (CPU package, each
+      dedicated GPU). Integrated graphics are left out because the CPU package already includes them.
+      Motherboard, drives, fans and power-supply losses aren't measured, so the PC draws more at the wall.
+      If your power supply reports its total output (a few USB-connected models do), that becomes
+      the total, and whatever the CPU and GPU don't account for is shown as *Rest of PC*.
+  * A 10-minute live chart (temperatures, load, fans, power), every fan and pump with RPM and duty, pinned sensors, top processes and recent events.
+  * The tiles fill as many columns as the window allows, with rows kept even (five tiles go 3 + 2, not 4 + 1). Cards keep their size as readings change, so nothing jumps on small screens.
 * **Fans**:
   * **Profiles** (e.g. Quiet, Gaming) that you switch with one click.
   * Each fan uses one of three modes: **BIOS**, **Manual %** or **Curve**.
@@ -148,6 +182,7 @@ FanPilot.exe --exit
   * A full event log: fan mode changes, safety overrides, stalls, sensors lost or found, service start and stop.
 * **Settings**:
   * Look: theme (dark, light or system), accent colour, °C/°F.
+  * Temperature colour ranges for each kind of component.
   * Tray icon and panel sensors.
   * Safety limits.
   * LAN access (read-only) and port.
