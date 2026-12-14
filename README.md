@@ -1,0 +1,268 @@
+# FanPilot
+
+[![Latest release](https://img.shields.io/github/v/release/kabalzo/FanPilot)](https://github.com/kabalzo/FanPilot/releases/latest)
+[![License: Unlicense](https://img.shields.io/badge/license-Unlicense-blue.svg)](LICENSE)
+![Windows 10/11 x64](https://img.shields.io/badge/Windows-10%20%7C%2011%20x64-0078D4)
+![.NET 10](https://img.shields.io/badge/.NET-10-512BD4)
+
+A lightweight, modern hardware monitor and fan controller for Windows. It combines the
+sensor coverage of [Open Hardware Monitor](https://github.com/openhardwaremonitor/openhardwaremonitor)
+(through its maintained successor, LibreHardwareMonitor) with
+[FanControl](https://github.com/Rem0o/FanControl.Releases)-style fan curves. It adds
+always-on logging, a history that shows which programs were running at any moment, alerts,
+and a live tray icon with a pop-up panel.
+
+**[Download FanPilot-Setup.exe](https://github.com/kabalzo/FanPilot/releases/latest)** (Windows 10/11 x64)
+
+![Overview page](docs/screenshots/overview.png)
+
+| Fans & curves | History | Tray panel |
+|---|---|---|
+| ![Fans page](docs/screenshots/fans.png) | ![History page](docs/screenshots/history.png) | ![Tray panel](docs/screenshots/tray-panel.png) |
+
+* **Service**: `FanPilot.Service.exe` runs as a Windows service (registered with NSSM). It
+  starts at boot before anyone signs in, reads every sensor once a second, drives the fans
+  and writes history to a local SQLite database. It serves the dashboard on
+  `http://localhost:47815`, which only accepts connections from this PC.
+* **Tray app**: `FanPilot.exe` starts when you sign in. It shows a live temperature in the
+  notification area; click it for a panel with temperatures, fans, load and power. It also
+  opens the dashboard in its own window (full screen, half screen, quarter, compact
+  always-on-top widget and more).
+
+All fans stay on **BIOS control** until you choose otherwise, so installing FanPilot
+changes nothing about how your fans behave.
+
+---
+
+## Install, upgrade or uninstall
+
+Download **`FanPilot-Setup.exe`** from [Releases](https://github.com/kabalzo/FanPilot/releases/latest), run it and accept
+the administrator prompt. One program does everything:
+
+* **Not installed:** installs FanPilot.
+* **An older version installed** (including one set up with `install.bat`): upgrades it.
+  Your fan profiles, settings and history are kept.
+* **The same version installed:** offers **Repair** or **Uninstall**.
+* **A newer version installed:** refuses to downgrade unless you add `/ALLOWDOWNGRADE`.
+
+Setup does the following:
+* downloads and installs the .NET 10 runtimes (ASP.NET Core and Windows Desktop) if they are missing,
+* offers to install the **PawnIO** driver if it is missing (it is needed for motherboard sensors and fan headers),
+* installs to `C:\Program Files\FanPilot` and registers the **FanPilot** service with NSSM. The service:
+  * starts at boot and runs as LocalSystem at above-normal priority,
+  * restarts if it stops, and stops gracefully, handing the fans back to the BIOS,
+  * keeps a rotating log,
+* waits until the service answers,
+* adds a Start menu entry and, if you leave the option ticked, starts the tray icon when you sign in.
+
+FanPilot also appears in **Settings → Apps → Installed apps**, where you can uninstall it.
+Uninstalling asks whether to delete settings and history, and keeps them by default.
+
+### From the command line
+```
+FanPilot-Setup.exe /VERYSILENT /SUPPRESSMSGBOXES             install or upgrade, no UI
+FanPilot-Setup.exe /UNINSTALL                                 uninstall (with prompts)
+FanPilot-Setup.exe /UNINSTALL /VERYSILENT /SUPPRESSMSGBOXES   uninstall silently, keep settings and history
+FanPilot-Setup.exe /UNINSTALL /VERYSILENT /PURGE              uninstall silently and delete settings and history
+```
+| Switch | Effect |
+|---|---|
+| `/SILENT` | Progress window only, no questions |
+| `/VERYSILENT` | No window at all |
+| `/SUPPRESSMSGBOXES` | Answer message boxes with their defaults |
+| `/LOG="C:\path\setup.log"` | Write a detailed log |
+| `/NOTRAY` | Don't start the tray icon after a silent install |
+| `/MERGETASKS="!startup"` | Don't start the tray icon at sign-in |
+| `/MERGETASKS="desktopicon"` | Add a desktop shortcut |
+| `/MERGETASKS="!pawnio"` | Don't install the PawnIO driver |
+| `/DIR="D:\Apps\FanPilot"` | Install somewhere else (first install only) |
+| `/ALLOWDOWNGRADE` | Allow installing over a newer version |
+| `/PURGE` | With `/UNINSTALL`: also delete settings, profiles and history |
+
+Exit codes:
+* `0`: done, including uninstall when nothing was installed.
+* `1`: setup could not start, for example because a newer version is installed.
+* `2`: cancelled.
+* `10`: installed, but the service did not answer within two minutes (see the service log).
+
+The uninstaller can also be run directly:
+`"C:\Program Files\FanPilot\unins000.exe" /VERYSILENT [/PURGE]`.
+
+### Without the installer
+`install.bat` and `uninstall.bat` in `dist\FanPilot` do the same with plain batch files and NSSM.
+
+---
+
+## Using it
+
+### Tray
+| Action | What happens |
+|---|---|
+| Hover the icon | Tooltip: profile, CPU/GPU temperature, the busiest fans, any alert. The icon stays free to click and drag. |
+| Click | Opens the live panel: temperatures, fan speeds with duty %, load, power and active alerts, with **Open dashboard / Fans / History** buttons. Click anywhere else or press Esc to close it. |
+| Double-click | Open the dashboard |
+| Right-click | Window layouts, switch profile, Boost (full speed for 5/15/60 min), pause fan control, restart service, start with Windows |
+
+The icon shows the CPU temperature by default. It turns amber at *warm* and red at *hot*.
+The thresholds come from your alert rules when you have them. You can choose any sensor
+for the icon, and which sensors the panel lists, in **Settings → Tray**, or with
+**Show in tray** on any sensor in **Sensors**.
+
+### Window layouts
+Use the buttons in the top bar or the tray menu: **left half, right half, full screen
+(F11), compact widget, maximize, top/bottom half, quarters, centered**. You can also
+**pin the window always on top**. Esc leaves full screen. Alt+1…6 switch pages.
+
+From a shortcut or a script:
+```
+FanPilot.exe --open --page=history --layout=left
+FanPilot.exe --fullscreen | --left | --right | --compact
+FanPilot.exe --exit
+```
+
+### Pages
+* **Overview**: CPU/GPU/system temperatures, memory, a 10-minute live chart (temperatures, load, fans, power), every fan and pump with RPM and duty, pinned sensors, top processes and recent events.
+* **Fans**:
+  * **Profiles** (e.g. Quiet, Gaming) that you switch with one click.
+  * Each fan uses one of three modes: **BIOS**, **Manual %** or **Curve**.
+  * Curve types:
+    * **Graph**: drag the points.
+    * **Linear**
+    * **Target range**: holds a temperature between two values by adjusting speed gradually.
+    * **Trigger**: idle/load speeds with a hysteresis gap.
+    * **Flat**
+    * **Mix**: the max, min, average or sum of other curves.
+  * A curve can follow one or more sensors (using their max, average or min) and has hysteresis and response-time smoothing.
+  * Per-fan settings: min/max %, offset, **zero-RPM below X%**, **start boost**, and ramp-up/down limits.
+  * **Calibrate** measures each fan's RPM at every duty and finds its stop and start points. **Identify** spins one fan up so you can find it in the case. **Pair** links a fan output to its RPM sensor automatically.
+  * **Identify all** and **Calibrate all** run the test on every fan, one after another. The banner shows which fan is being tested (for example "fan 3 of 9") and has **Cancel all**. Calibrate all identifies any fan without a confirmed RPM sensor first, and skips empty headers after a few seconds. Both stop by themselves if the CPU or GPU gets hot.
+  * Every slider has **−** and **+** buttons: one step per click, repeating while held (keyboard: Tab to a button, then Enter or Space).
+* **Sensors**: every sensor from every device (CPU, GPU, motherboard Super I/O, embedded controllers, RAM, NVMe/SATA, NIC, PSU, battery). Each sensor shows its value, min, max and a sparkline. You can rename, hide, pin, alert on, or use it as the tray icon.
+* **History**:
+  * Charts by range: 1 h, 6 h, 24 h, 7 d, 30 d, 1 y or custom.
+  * One small chart per unit, all sharing a crosshair, with alert lines and event markers.
+  * **Click or drag on a chart to see what was running then**: the top programs by CPU, GPU and memory for that moment.
+  * Table view and CSV export.
+* **Alerts**:
+  * Rules such as "CPU above 90 °C for 10 s" or "Pump below 500 RPM", with Windows notifications from the tray.
+  * A full event log: fan mode changes, safety overrides, stalls, sensors lost or found, service start and stop.
+* **Settings**:
+  * Look: theme (dark, light or system), accent colour, °C/°F.
+  * Tray icon and panel sensors.
+  * Safety limits.
+  * LAN access (read-only) and port.
+  * Sampling and retention, database size and clean-up.
+  * Hardware groups to monitor.
+  * Diagnostics (copy a report).
+
+### Safety
+* If any CPU or GPU temperature reaches its critical limit (95 °C and 90 °C by default),
+  every fan FanPilot controls goes to 100 % until the temperature falls 8 °C below that limit.
+* If a curve's temperature sensor disappears, its fans run at 100 %.
+* A fan that stops while it is being driven is reported as a stall.
+* When the service stops, crashes and is restarted, or is uninstalled, every fan is handed
+  back to the BIOS.
+
+### Other fan software
+Two programs driving the same fan fight over it. FanPilot detects FanControl, Armoury
+Crate / Fan Xpert, iCUE, NZXT CAM, MSI Center, Argus Monitor and SpeedFan, and shows a
+banner. Monitoring alongside them is fine. Before you switch a fan to Manual or Curve
+in FanPilot, turn off control of that fan in the other program, or close the program.
+
+---
+
+## Where things are
+| What | Where |
+|---|---|
+| Program | `C:\Program Files\FanPilot` (uninstall from Settings → Apps, or `unins000.exe`) |
+| Settings | `C:\ProgramData\FanPilot\config.json` (edit in the dashboard, which saves instantly) |
+| History database | `C:\ProgramData\FanPilot\history.db` (SQLite) |
+| Service log | `C:\ProgramData\FanPilot\logs\service.log` (rotated at 5 MB) |
+| Tray/window state | `%LOCALAPPDATA%\FanPilot` |
+| Dashboard | `http://localhost:47815` (any browser) |
+
+Retention defaults:
+* Every 2 s for 3 days.
+* 1-minute averages for 30 days.
+* Hourly averages for 5 years.
+* Process samples for 90 days.
+
+Rows are compressed. With about 600 sensors (a typical desktop), the database levels off at
+around 300 MB once those windows are full and then grows about 20 MB a year. You can change
+retention, see the size and clean up in **Settings → Sampling & history**.
+
+### Service management
+```
+sc query FanPilot                    status
+net stop FanPilot / net start FanPilot
+"C:\Program Files\FanPilot\nssm.exe" edit FanPilot     NSSM settings dialog
+```
+
+### Local API
+The dashboard is built on a small JSON API. These GET endpoints are available:
+* `/api/status`, `/api/summary`, `/api/snapshot`, `/api/live` (server-sent events)
+* `/api/history?ids=…&from=…&to=…`, `/api/history/processes?at=…`
+* `/api/events`, `/api/export.csv`
+
+Requests that change anything need the header `X-FanPilot: 1` and must come from this PC.
+
+---
+
+## Build from source
+Requirements: Windows 10/11 x64 and the .NET 10 SDK.
+
+```
+build.bat                       -> dist\FanPilot (service + tray + web UI) and dist\FanPilot-Setup.exe
+dotnet build FanPilot.slnx      debug build
+src\FanPilot.Service\bin\Debug\net10.0-windows\win-x64\FanPilot.Service.exe --port 47816 --data C:\temp\fp
+```
+To test, run the service in a console as administrator: Ctrl+C stops it and returns the
+fans to BIOS control. Then point the tray app at that instance:
+`FanPilot.exe --url=http://127.0.0.1:47816`.
+
+The installer needs Inno Setup 6 (`winget install JRSoftware.InnoSetup`) and the 64-bit
+`nssm.exe` in `tools\` (build.bat copies it from `C:\Program Files\nssm` when it is there).
+To test the installer itself without touching a real installation, compile a side-by-side copy:
+`ISCC /DVariant=Test installer\FanPilot.iss`. It uses the service FanPilotTest, port 47818 and its own folders.
+
+| Project | |
+|---|---|
+| `src/FanPilot.Service` | ASP.NET Core minimal API + hardware engine (LibreHardwareMonitorLib), SQLite history, process sampler, alert engine, web UI in `wwwroot` (vanilla JS, no build step) |
+| `src/FanPilot.Tray` | WinForms + WebView2 tray app: custom-drawn icon, pop-up panel and menus, and the dashboard window with layouts |
+
+---
+
+## Credits
+
+FanPilot was built from scratch, inspired by two projects:
+
+* **[FanControl](https://github.com/Rem0o/FanControl.Releases)** by Rémi Mercier (Rem0o). Its
+  fan curve types (graph, linear, trigger, flat, mix) and per-fan tuning (start and stop
+  points, step limits) shaped FanPilot's Fans page.
+  FanPilot contains none of FanControl's code.
+* **[Open Hardware Monitor](https://github.com/openhardwaremonitor/openhardwaremonitor)** by
+  Michael Möller and contributors. Its sensor tree, min/max tracking and tray readouts
+  shaped FanPilot's Sensors page and tray icon. FanPilot reads hardware through
+  **[LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor)**,
+  the community-maintained fork of Open Hardware Monitor, used unmodified as a library (MPL-2.0).
+
+FanPilot also relies on:
+* **[PawnIO](https://github.com/namazso/PawnIO)** by namazso: the signed driver that gives
+  LibreHardwareMonitor access to motherboard sensors and fan headers.
+* **[NSSM](https://nssm.cc)** by Iain Patterson: runs FanPilot as a Windows service.
+* **[Inno Setup](https://jrsoftware.org/isinfo.php)** by Jordan Russell and Martijn Laan: builds the installer.
+* **[SQLite](https://sqlite.org)**, **[HidSharp](https://software.seekye.com/hidsharp)**,
+  **[SQLitePCLRaw](https://github.com/ericsink/SQLitePCL.raw)**, the
+  **[Blacktempel](https://github.com/Blacktempel)** hardware toolkits, **.NET** and **WebView2**.
+
+The full list, with versions, licenses and license texts, is in
+[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+
+## License
+
+FanPilot's own code is released into the public domain under the [Unlicense](LICENSE).
+You can copy, modify, sell and distribute it for any purpose, without asking.
+
+The third-party components FanPilot ships with keep their own licenses (MPL-2.0,
+Apache-2.0, MIT, a BSD-style license and public domain). See
+[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).

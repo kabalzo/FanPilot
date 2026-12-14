@@ -1,0 +1,239 @@
+import { S, on, api, connect, loadConfig, loadStatus, host, activeProfile, dur, go } from './core.js';
+import { h, icon, clear, menu, guard, selectEl } from './ui.js';
+import overview from './pages/overview.js';
+import fans from './pages/fans.js';
+import sensors from './pages/sensors.js';
+import history from './pages/history.js';
+import alerts from './pages/alerts.js';
+import settings from './pages/settings.js';
+import compact from './pages/compact.js';
+
+const PAGES = { overview, fans, sensors, history, alerts, settings, compact };
+const NAV = [
+  ['overview', 'Overview', 'overview'],
+  ['fans', 'Fans & curves', 'fan'],
+  ['sensors', 'Sensors', 'sensors'],
+  ['history', 'History', 'history'],
+  ['alerts', 'Alerts & log', 'bell'],
+  ['settings', 'Settings', 'settings'],
+];
+
+const rail = document.getElementById('rail');
+const topbar = document.getElementById('topbar');
+const banners = document.getElementById('banners');
+const pageEl = document.getElementById('page');
+let current = null;
+let currentName = null;
+const dismissed = new Set(JSON.parse(sessionStorage.getItem('fp.dismissed') || '[]'));
+
+function route() {
+  const raw = location.hash.replace(/^#\/?/, '');
+  const [name, query] = raw.split('?');
+  return { name: PAGES[name] ? name : 'overview', params: new URLSearchParams(query || '') };
+}
+
+// ------------------------------------------------------------------ rail
+function buildRail() {
+  clear(rail);
+  rail.append(h('div', { class: 'brand' }, h('img', { src: 'favicon.svg', alt: '' }), h('span', null, 'FanPilot', h('small', null, 'Thermals & fan control'))));
+  for (const [id, label, ic] of NAV) {
+    rail.append(h('a', { class: 'nav-item', href: `#/${id}`, 'data-page': id, title: label }, icon(ic, 20), h('span', { class: 'label' }, label), id === 'alerts' ? h('span', { class: 'count', hidden: true }) : null));
+  }
+  rail.append(h('div', { class: 'rail-spacer' }));
+  rail.append(h('div', { class: 'rail-foot', id: 'railFoot' }));
+}
+function updateRail() {
+  rail.querySelectorAll('.nav-item').forEach(a => a.classList.toggle('active', a.dataset.page === currentName));
+  const n = S.tick?.alerts?.length || 0;
+  const c = rail.querySelector('.nav-item[data-page="alerts"] .count');
+  if (c) { c.hidden = !n; c.textContent = n; }
+  const foot = document.getElementById('railFoot');
+  if (foot && S.tick) {
+    const managed = S.tick.controls.filter(x => !['bios', 'paused'].includes(x.state)).length;
+    clear(foot).append(
+      h('div', { class: 'row' }, h('span', { class: `status-dot ${S.connected ? '' : 'off'}` }), h('b', null, S.connected ? 'Live' : 'Offline'), h('span', { class: 'faint' }, `· ${S.sensors.length} sensors`)),
+      h('div', null, 'Profile ', h('b', null, activeProfile()?.name || '—')),
+      h('div', null, managed ? `${managed} fan${managed === 1 ? '' : 's'} managed` : 'All fans on BIOS control'));
+  }
+}
+
+// ------------------------------------------------------------------ topbar
+let boostBtn, profileSel, title;
+function buildTopbar() {
+  clear(topbar);
+  title = h('h1');
+  profileSel = h('span');
+  boostBtn = h('button', { class: 'btn', title: 'Run every fan at 100% for a while', onclick: e => boostMenu(e.currentTarget) }, icon('wind', 16), h('span', null, 'Boost'));
+  const winBtns = h('div', { class: 'win-btns' });
+  const wb = (ic, tip, cmd) => h('button', { class: 'btn ghost icon', title: tip, onclick: () => layout(cmd) }, icon(ic, 18));
+  if (host.available) {
+    winBtns.append(
+      wb('snapL', 'Snap to left half', 'left'),
+      wb('snapR', 'Snap to right half', 'right'),
+      wb('full', 'Full screen (F11)', 'full'),
+      wb('compact', 'Compact widget', 'compact'),
+      h('button', { class: 'btn ghost icon', title: 'More layouts', onclick: e => layoutMenu(e.currentTarget) }, icon('layout', 18)));
+  } else {
+    winBtns.append(h('button', { class: 'btn ghost icon', title: 'Full screen (F11)', onclick: () => layout('full') }, icon('full', 18)));
+  }
+  topbar.append(title, h('div', { class: 'spacer' }), profileSel, boostBtn, winBtns);
+}
+function updateTopbar() {
+  title.textContent = current?.title || '';
+  const c = S.config;
+  if (c) {
+    const sel = selectEl(c.profiles.map(p => ({ value: p.id, label: p.name })), c.activeProfileId,
+      id => guard(api.post(`/api/profiles/${id}/activate`), 'Profile switched'));
+    sel.title = 'Active fan profile';
+    sel.style.maxWidth = '200px';
+    clear(profileSel).append(sel);
+  }
+  const until = S.tick?.boostUntil;
+  boostBtn.classList.toggle('on', !!until);
+  boostBtn.querySelector('span').textContent = until ? `Boost · ${dur((until - Date.now()) / 1000)}` : 'Boost';
+}
+function boostMenu(anchor) {
+  const active = !!S.tick?.boostUntil;
+  const set = m => guard(api.post('/api/boost', { minutes: m }), m ? `Boost on for ${m} min` : 'Boost off');
+  menu(anchor, [
+    { title: 'All fans to 100%' },
+    { label: '5 minutes', icon: 'wind', onClick: () => set(5) },
+    { label: '15 minutes', icon: 'wind', onClick: () => set(15) },
+    { label: '1 hour', icon: 'wind', onClick: () => set(60) },
+    active && '-',
+    active && { label: 'Stop boost', icon: 'x', onClick: () => set(0) },
+  ], { align: 'right' });
+}
+function layout(cmd) {
+  if (host.available) { host.send('layout', cmd); return; }
+  if (cmd === 'full') {
+    if (document.fullscreenElement) document.exitFullscreen(); else document.documentElement.requestFullscreen?.();
+  }
+}
+function layoutMenu(anchor) {
+  const L = (label, ic, cmd) => ({ label, icon: ic, onClick: () => layout(cmd), checked: host.layout === cmd });
+  menu(anchor, [
+    { title: 'Window layout' },
+    L('Full screen', 'full', 'full'),
+    L('Maximized', 'window', 'max'),
+    L('Centered', 'window', 'center'),
+    '-',
+    L('Left half', 'snapL', 'left'),
+    L('Right half', 'snapR', 'right'),
+    L('Top half', 'layout', 'top'),
+    L('Bottom half', 'layout', 'bottom'),
+    '-',
+    L('Top-left quarter', 'layout', 'tl'),
+    L('Top-right quarter', 'layout', 'tr'),
+    L('Bottom-left quarter', 'layout', 'bl'),
+    L('Bottom-right quarter', 'layout', 'br'),
+    '-',
+    L('Compact widget', 'compact', 'compact'),
+    { label: 'Always on top', icon: 'pin', checked: host.topmost, onClick: () => host.send('topmost', !host.topmost) },
+    { label: 'Open in browser', icon: 'external', onClick: () => host.send('openExternal', location.origin + '/' + location.hash) },
+  ], { align: 'right' });
+}
+
+// ------------------------------------------------------------------ banners
+function banner(kind, ic, content, actions = [], key) {
+  return h('div', { class: `banner ${kind}` }, icon(ic, 20), h('div', { class: 'grow' }, content), ...actions,
+    key ? h('button', { class: 'btn ghost sm icon', title: 'Dismiss', onclick: () => { dismissed.add(key); sessionStorage.setItem('fp.dismissed', JSON.stringify([...dismissed])); updateBanners(); } }, icon('x', 14)) : null);
+}
+let lastBannerKey = '';
+function updateBanners() {
+  const t = S.tick, st = S.status;
+  const list = [];
+  if (!S.connected) {
+    list.push(banner('crit', 'alert', [h('b', null, 'Service not reachable. '), 'Reconnecting… If it does not come back, start the FanPilot service.'],
+      host.available ? [h('button', { class: 'btn sm', onclick: () => host.send('startService') }, 'Start service')] : []));
+  }
+  if (t?.safety?.active) list.push(banner('crit', 'shield', [h('b', null, 'Safety override. '), t.safety.reason + ' — managed fans are at 100%.']));
+  for (const a of t?.alerts || []) list.push(banner(a.level === 'critical' ? 'crit' : 'warn', 'temp', [h('b', null, a.name + ': '), a.message]));
+  if (t?.job?.state === 'running') {
+    const j = t.job;
+    const which = j.batchTotal ? ` — fan ${j.batchIndex} of ${j.batchTotal}` : '';
+    list.push(banner('info', 'fan', [h('b', null, `${j.kind === 'identify' ? 'Identifying' : 'Calibrating'} ${j.controlName}${which}. `), `${j.message || ''} (step ${j.step + 1} of ${j.totalSteps}, ${Math.round(j.percent)}%${j.rpm != null ? `, ${Math.round(j.rpm)} RPM` : ''})`],
+      [h('button', { class: 'btn sm', onclick: () => guard(api.post('/api/jobs/cancel'), 'Cancelled') }, j.batchTotal ? 'Cancel all' : 'Cancel')]));
+  }
+  if (t?.boostUntil) list.push(banner('warn', 'wind', [h('b', null, 'Boost. '), `All fans at 100% until ${new Date(t.boostUntil).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}.`],
+    [h('button', { class: 'btn sm', onclick: () => guard(api.post('/api/boost', { minutes: 0 }), 'Boost off') }, 'Stop')]));
+  if (S.config && !S.config.controlEnabled) list.push(banner('info', 'pause', [h('b', null, 'Fan control paused. '), 'Every fan is on BIOS control.'],
+    [h('button', { class: 'btn sm', onclick: () => guard(api.post('/api/control/enabled', { enabled: true }), 'Fan control resumed') }, 'Resume')]));
+  const managed = t?.controls?.some(c => !['bios', 'paused'].includes(c.state));
+  if (st?.conflicts?.length && managed && !dismissed.has('conflict')) {
+    list.push(banner('warn', 'alert', [h('b', null, `${st.conflicts.join(', ')} ${st.conflicts.length > 1 ? 'are' : 'is'} also running. `),
+      'If two apps write to the same fan they fight over it — keep shared fans on BIOS mode here, or close the other app.'], [], 'conflict'));
+  }
+  if (st && !st.elevated && !dismissed.has('elev')) list.push(banner('warn', 'shield', [h('b', null, 'Limited access. '), 'The service is not running as administrator, so motherboard sensors and fan control are unavailable. Install it with install.bat.'], [], 'elev'));
+  if (st && st.elevated && !st.pawnIO && !dismissed.has('pawn')) list.push(banner('warn', 'info', [h('b', null, 'PawnIO driver not found. '), 'Motherboard (Super I/O) sensors and fan headers need it. Run install.bat or install PawnIO from pawnio.eu.'], [], 'pawn'));
+
+  const key = list.map(b => b.textContent).join('|');
+  if (key === lastBannerKey) return;
+  lastBannerKey = key;
+  clear(banners).append(...list);
+}
+
+// ------------------------------------------------------------------ page lifecycle
+function mountPage() {
+  const { name, params } = route();
+  if (current && currentName === name && current.params?.(params)) return; // page handles param change in place
+  current?.unmount?.();
+  currentName = name;
+  current = PAGES[name];
+  document.body.classList.toggle('compact', name === 'compact');
+  clear(pageEl);
+  pageEl.scrollTop = 0;
+  const inner = h('div', { class: 'page-inner' });
+  pageEl.append(inner);
+  if (!S.config || !S.meta || !S.tick?.ready) {
+    inner.append(h('div', { class: 'card empty', style: { marginTop: '10vh' } }, icon('fan', 36, 'spin-slow'), h('b', null, 'Connecting to FanPilot…'), h('div', { id: 'bootStatus' }, S.tick?.status || 'Waiting for the service')));
+    current = { title: PAGES[name].title, pending: true };
+  } else {
+    current.mount(inner, params);
+  }
+  updateTopbar();
+  updateRail();
+}
+
+function ready() { return S.config && S.meta && S.tick?.ready; }
+
+on('tick', t => {
+  if (current?.pending) {
+    const bs = document.getElementById('bootStatus');
+    if (bs) bs.textContent = t.status;
+    if (ready()) mountPage();
+    return;
+  }
+  current?.tick?.(t);
+  updateRail();
+  updateTopbar();
+  updateBanners();
+});
+on('config', () => {
+  if (current?.pending && ready()) { mountPage(); return; }
+  current?.config?.();
+  updateTopbar();
+  updateRail();
+  updateBanners();
+});
+on('meta', () => { if (!current?.pending) current?.meta?.(); });
+on('conn', ok => { updateBanners(); updateRail(); if (ok) loadStatus(); });
+on('status', updateBanners);
+on('host', () => current?.host?.());
+
+addEventListener('hashchange', mountPage);
+addEventListener('keydown', e => {
+  if (e.key === 'F11') { e.preventDefault(); layout('full'); }
+  else if (e.key === 'Escape' && host.available && host.layout === 'full') layout('restore');
+  else if (e.altKey && /^[1-6]$/.test(e.key)) { e.preventDefault(); go(NAV[+e.key - 1][0]); }
+});
+
+// ------------------------------------------------------------------ boot
+buildRail();
+buildTopbar();
+mountPage();
+connect();
+loadConfig().catch(() => {});
+loadStatus();
+setInterval(loadStatus, 30000);
+setInterval(() => { updateTopbar(); }, 1000);

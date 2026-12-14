@@ -1,0 +1,6 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/FanPilot.Service/FanPilot.Service.csproj" />
+    <Project Path="src/FanPilot.Tray/FanPilot.Tray.csproj" />
+  </Folder>
+</Solution>
