@@ -19,6 +19,7 @@ public sealed class SettingsDto
 {
     public int? Port { get; set; }
     public bool? LanAccess { get; set; }
+    public bool? CheckForUpdates { get; set; }
     public int? PollIntervalMs { get; set; }
     public int? LogIntervalSec { get; set; }
     public int? ProcessIntervalSec { get; set; }
@@ -71,6 +72,7 @@ public static class Endpoints
             {
                 if (d.Port is int port) c.Port = port;
                 if (d.LanAccess is bool lan) c.LanAccess = lan;
+                if (d.CheckForUpdates is bool cu) c.CheckForUpdates = cu;
                 if (d.PollIntervalMs is int pi) c.PollIntervalMs = pi;
                 if (d.LogIntervalSec is int li) c.LogIntervalSec = li;
                 if (d.ProcessIntervalSec is int pri) c.ProcessIntervalSec = pri;
@@ -227,6 +229,13 @@ public static class Endpoints
             return Results.Ok();
         });
         api.MapGet("/report", async (Engine e) => Results.Text(await e.Invoke((hw, _) => hw.GetReport()), "text/plain"));
+
+        api.MapPost("/updates/check", async (UpdateChecker u) =>
+        {
+            // Retries can take minutes; the result shows up in /status either way.
+            await Task.WhenAny(u.CheckAsync(), Task.Delay(3000));
+            return Results.Ok();
+        });
 
         // ---- history
         api.MapGet("/history", (string ids, long? from, long? to, int? points, HistoryStore db, ConfigStore c) =>
@@ -536,14 +545,16 @@ public static class Endpoints
 
     // ------------------------------------------------------------------ status
 
-    private static IResult Status(Engine e, ConfigStore c, ProcessSampler ps, AppPaths paths, ServiceInfo info)
+    private static IResult Status(Engine e, ConfigStore c, ProcessSampler ps, AppPaths paths, ServiceInfo info, UpdateChecker updates)
     {
         var s = e.Live;
         using var proc = Process.GetCurrentProcess();
         var cfg = c.Current;
         return Results.Json(new
         {
-            version = typeof(Endpoints).Assembly.GetName().Version?.ToString(3),
+            version = UpdateChecker.Current.ToString(3),
+            update = !cfg.CheckForUpdates || !updates.Checked ? null
+                : new { available = updates.Available, url = UpdateChecker.ReleasesUrl },
             startedAt = e.StartedAt.ToUnixTimeMilliseconds(),
             ready = s.Ready,
             status = s.Status,

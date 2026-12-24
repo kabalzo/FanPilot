@@ -25,7 +25,7 @@ internal sealed class TrayContext : ApplicationContext
     private MainWindow? _main;
     private ContextMenuStrip? _menu;
     private Summary? _summary;
-    private bool _online, _polling, _everOnline;
+    private bool _online, _polling, _everOnline, _updateCheckSent;
     private int _fails;
     private string _iconKey = "", _tip = "";
     private string _lastTheme = "dark";
@@ -77,6 +77,7 @@ internal sealed class TrayContext : ApplicationContext
             _fails = 0;
             _online = true;
             _everOnline = true;
+            if (!_updateCheckSent) { _updateCheckSent = true; _ = RequestUpdateCheckAsync(); }
             if (s?.Common is { } c) { _lastTheme = c.Theme ?? _lastTheme; _lastAccent = c.Accent; }
             UpdateIcon();
             if (_flyout.Visible) _flyout.SetData(_summary, Pal(), null);
@@ -100,6 +101,12 @@ internal sealed class TrayContext : ApplicationContext
             _polling = false;
             _poll.Interval = _flyout.Visible ? 1000 : _online ? 2000 : 3000;
         }
+    }
+
+    /// <summary>Once per launch: the service looks for a newer release (if that is on) and the dashboard shows it.</summary>
+    private async Task RequestUpdateCheckAsync()
+    {
+        try { await Client.PostAsync("api/updates/check"); } catch { /* an older service, or it just stopped */ }
     }
 
     private void UpdateIcon()

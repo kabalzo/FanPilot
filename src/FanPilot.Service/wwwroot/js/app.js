@@ -35,7 +35,7 @@ function route() {
 // ------------------------------------------------------------------ rail
 function buildRail() {
   clear(rail);
-  rail.append(h('div', { class: 'brand' }, h('img', { src: 'favicon.svg', alt: '' }), h('span', null, 'FanPilot', h('small', null, 'Thermals & fan control'))));
+  rail.append(h('div', { class: 'brand' }, h('img', { src: 'favicon.svg', alt: '' }), h('span', null, 'FanPilot', h('span', { class: 'ver num', id: 'railVer' }), h('small', null, 'Thermals & fan control'))));
   for (const [id, label, ic] of NAV) {
     rail.append(h('a', { class: 'nav-item', href: `#/${id}`, 'data-page': id, title: label }, icon(ic, 20), h('span', { class: 'label' }, label), id === 'alerts' ? h('span', { class: 'count', hidden: true }) : null));
   }
@@ -43,6 +43,7 @@ function buildRail() {
   rail.append(h('div', { class: 'rail-foot', id: 'railFoot' }));
 }
 function updateRail() {
+  document.getElementById('railVer').textContent = S.status?.version ? `v${S.status.version}` : '';
   rail.querySelectorAll('.nav-item').forEach(a => a.classList.toggle('active', a.dataset.page === currentName));
   const n = S.tick?.alerts?.length || 0;
   const c = rail.querySelector('.nav-item[data-page="alerts"] .count');
@@ -58,10 +59,11 @@ function updateRail() {
 }
 
 // ------------------------------------------------------------------ topbar
-let boostBtn, coolBtn, profileSel, title;
+let boostBtn, coolBtn, profileSel, title, updateEl;
 function buildTopbar() {
   clear(topbar);
   title = h('h1');
+  updateEl = h('div', { class: 'update-slot', role: 'status' });
   profileSel = h('span');
   coolBtn = h('button', { class: 'btn cool-btn', 'aria-label': 'Keep Cool', title: 'Let FanPilot set every fan it can control: as quiet as possible while parts stay just below moderate', onclick: () => {
     const on = !keepCoolOn();
@@ -80,7 +82,7 @@ function buildTopbar() {
   } else {
     winBtns.append(h('button', { class: 'btn ghost icon', title: 'Full screen (F11)', onclick: () => layout('full') }, icon('full', 18)));
   }
-  topbar.append(title, h('div', { class: 'spacer' }), profileSel, coolBtn, boostBtn, winBtns);
+  topbar.append(title, updateEl, profileSel, coolBtn, boostBtn, winBtns);
 }
 function updateTopbar() {
   title.textContent = current?.title || '';
@@ -97,6 +99,21 @@ function updateTopbar() {
   const until = S.tick?.boostUntil;
   boostBtn.classList.toggle('on', !!until);
   boostBtn.querySelector('span').textContent = until ? `Boost · ${dur((until - Date.now()) / 1000)}` : 'Boost';
+}
+/** Newer release on GitHub. Dismissing hides it until the release after that one. */
+const UPDATE_KEY = 'fp.updateDismissed';
+const onThisPc = ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);
+function updateUpdate() {
+  const u = S.config?.checkForUpdates ? S.status?.update : null;
+  const v = onThisPc && u?.available && localStorage.getItem(UPDATE_KEY) !== u.available ? u.available : '';
+  if (updateEl.dataset.v === v) return;
+  updateEl.dataset.v = v;
+  clear(updateEl);
+  if (!v) return;
+  updateEl.append(h('div', { class: 'update-bar' }, icon('download', 16),
+    h('span', { class: 'txt', title: `FanPilot ${v} is available. You have ${S.status.version}.` }, h('b', null, `FanPilot ${v}`), ' is available'),
+    h('a', { class: 'btn primary sm', href: u.url, target: '_blank', rel: 'noopener', title: 'Open the download page on GitHub' }, 'Download'),
+    h('button', { class: 'btn ghost sm icon', title: 'Dismiss', 'aria-label': 'Dismiss', onclick: () => { localStorage.setItem(UPDATE_KEY, v); updateUpdate(); } }, icon('x', 14))));
 }
 function boostMenu(anchor) {
   const active = !!S.tick?.boostUntil;
@@ -219,12 +236,13 @@ on('config', () => {
   if (current?.pending && ready()) { mountPage(); return; }
   current?.config?.();
   updateTopbar();
+  updateUpdate();
   updateRail();
   updateBanners();
 });
 on('meta', () => { if (!current?.pending) current?.meta?.(); });
 on('conn', ok => { updateBanners(); updateRail(); if (ok) loadStatus(); });
-on('status', updateBanners);
+on('status', () => { updateBanners(); updateUpdate(); updateRail(); });
 on('host', () => current?.host?.());
 
 addEventListener('hashchange', mountPage);

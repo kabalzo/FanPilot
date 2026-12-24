@@ -77,7 +77,7 @@ function pushRing(tick) {
   r.len = Math.min(r.len + 1, r.n);
 }
 
-// History fetched from the service to pre-fill the live views (id -> { t: ms[], v: [] }).
+// History fetched from the service to pre-fill the live views (id -> { t: ms[], v: [], step: ms }).
 const seed = new Map();
 const seeding = new Map();
 /** Pre-fills the last `seconds` of the given sensors from the history database (once per sensor). */
@@ -89,8 +89,8 @@ export async function seedHistory(ids, seconds = RING) {
       try {
         const r = await api.get(`/api/history?ids=${encodeURIComponent(need.join(','))}&from=${from}&to=${to}&points=${seconds}`);
         const t = r.t.map(x => x * 1000);
-        for (const id of need) seed.set(id, { t, v: r.series[id]?.avg || [] });
-      } catch { for (const id of need) seed.set(id, { t: [], v: [] }); }
+        for (const id of need) seed.set(id, { t, v: r.series[id]?.avg || [], step: r.step * 1000 });
+      } catch { for (const id of need) seed.set(id, { t: [], v: [], step: 1000 }); }
       finally { for (const id of need) seeding.delete(id); }
     })();
     for (const id of need) seeding.set(id, p);
@@ -98,15 +98,16 @@ export async function seedHistory(ids, seconds = RING) {
   await Promise.all(ids.map(id => seeding.get(id)).filter(Boolean));
 }
 
-/** Live series for one sensor: seeded history, then the in-page ring. { t: [], v: [] } oldest first. */
+/** Live series for one sensor: seeded history, then the in-page ring. { t: [], v: [], step } oldest first. */
 export function liveSeries(id, seconds = RING) {
   const r = S.ring, s = S.byId.get(id);
-  const out = { t: [], v: [] };
+  const out = { t: [], v: [], step: 1000 };
   if (!r || !s) return out;
   const cutoff = Date.now() - seconds * 1000;
   const first = r.len ? r.t[(r.head - r.len + r.n) % r.n] : Infinity;
   const sd = seed.get(id);
   if (sd) {
+    out.step = Math.max(out.step, sd.step);
     for (let k = 0; k < sd.t.length; k++) {
       if (sd.t[k] < cutoff || sd.t[k] >= first - 500) continue;
       out.t.push(sd.t[k]);
@@ -121,6 +122,25 @@ export function liveSeries(id, seconds = RING) {
     out.v.push(Number.isNaN(v) ? null : v);
   }
   return out;
+}
+
+/**
+ * Puts live series on one timeline: every time any of them was read. History is fetched per sensor at different
+ * moments, so its timestamps rarely match between sensors; each series takes its nearest reading instead.
+ * Readings further away than half of what the chart draws as a gap don't count, so real gaps stay.
+ */
+export function alignSeries(series) {
+  const step = Math.max(1000, ...series.map(s => s.step || 0));
+  const reach = Math.max(step * 3.5, 5000) / 2;
+  const t = [...new Set(series.flatMap(s => s.t))].sort((a, b) => a - b);
+  const values = series.map(s => {
+    let k = 0;
+    return t.map(x => {
+      while (k + 1 < s.t.length && Math.abs(s.t[k + 1] - x) <= Math.abs(s.t[k] - x)) k++;
+      return s.t.length && Math.abs(s.t[k] - x) <= reach ? s.v[k] : null;
+    });
+  });
+  return { t, step, values };
 }
 
 export function value(id) {

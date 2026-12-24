@@ -169,7 +169,13 @@ async function restart() {
 function diagnostics() {
   diagEl = h('div');
   renderDiag();
-  return section('About & diagnostics', null, diagEl);
+  const setCheck = async on => {
+    await put({ checkForUpdates: on }, 'Saved');
+    if (on) { await api.post('/api/updates/check').catch(() => {}); renderDiag(); }
+  };
+  return section('About & diagnostics', null,
+    setRow('Check for updates', 'Asks GitHub for a newer release once each time FanPilot starts', toggle(S.config.checkForUpdates, setCheck)),
+    diagEl);
 }
 async function renderDiag() {
   const st = await loadStatus();
@@ -180,7 +186,9 @@ async function renderDiag() {
   clear(diagEl).append(
     h('div', { class: 'grid-2e' },
       h('dl', { class: 'kv' },
-        h('dt', null, 'Version'), h('dd', null, 'FanPilot ' + st.version),
+        h('dt', null, 'Version'), h('dd', null, 'FanPilot ' + st.version,
+          st.update?.available ? [' · ', h('a', { href: st.update.url, target: '_blank', rel: 'noopener' }, `${st.update.available} is available`)]
+            : st.update ? h('span', { class: 'faint' }, ' · up to date') : null),
         h('dt', null, 'Running'), h('dd', null, `${dur((Date.now() - st.startedAt) / 1000)}${st.asService ? ' · as a Windows service' : ' · as a regular program'}`),
         h('dt', null, 'Administrator'), h('dd', null, yes(st.elevated, 'Yes', 'No — limited sensors, no fan control')),
         h('dt', null, 'PawnIO driver'), h('dd', null, yes(st.pawnIO, 'Installed', 'Not installed — motherboard sensors unavailable')),

@@ -16,6 +16,8 @@ public sealed class AppConfig
     public int Port { get; set; } = 47815;
     /// <summary>Expose the dashboard read-only on the LAN (changes still only allowed from this PC).</summary>
     public bool LanAccess { get; set; }
+    /// <summary>Ask GitHub for a newer FanPilot release once per launch.</summary>
+    public bool CheckForUpdates { get; set; } = true;
 
     // --- Sampling & logging ---
     public int PollIntervalMs { get; set; } = 1000;

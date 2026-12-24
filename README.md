@@ -58,6 +58,12 @@ Setup does the following:
 FanPilot also appears in **Settings → Apps → Installed apps**, where you can uninstall it.
 Uninstalling asks whether to delete settings and history, and keeps them by default.
 
+### Updates
+Each time FanPilot starts it asks GitHub once whether there is a newer release. If there is, a banner
+in the top bar links to the download; dismiss it and it stays away until the release after that. The request
+contains nothing about you or your PC, and nothing is downloaded or installed by itself. Turn it off in
+**Settings → About & diagnostics → Check for updates**. The installed version is shown next to the FanPilot name.
+
 ### From the command line
 ```
 FanPilot-Setup.exe /VERYSILENT /SUPPRESSMSGBOXES             install or upgrade, no UI
@@ -192,6 +198,7 @@ FanPilot.exe --exit
   * LAN access (read-only) and port.
   * Sampling and retention, database size and clean-up.
   * Hardware groups to monitor.
+  * Update check on or off.
   * Diagnostics (copy a report).
 
 ### Safety

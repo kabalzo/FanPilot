@@ -1,4 +1,4 @@
-import { S, api, value, maxOf, minOf, parts, fmt, sensorLabel, hwShort, severity, liveSeries, seedHistory, axisFormatter, ago, go, controlName, fmtTime, clamp } from '../core.js';
+import { S, api, value, maxOf, minOf, parts, fmt, sensorLabel, hwShort, severity, liveSeries, alignSeries, seedHistory, axisFormatter, ago, go, controlName, fmtTime, clamp } from '../core.js';
 import { h, icon, clear, procCell, fanState, fanBadge, wire, seg, paintTemp, hotBadge } from '../ui.js';
 import { TimeChart, sparkline, seriesColor, cssVar } from '../charts.js';
 
@@ -226,16 +226,8 @@ function updateChart() {
   const ids = chartSeries();
   const type = MODE_TYPE[chartMode];
   const now = S.tick?.t || Date.now();
-  // Align every series on the first series' timestamps (they share the same ticks).
-  const series = ids.map((id, i) => ({ id, name: sensorLabel(id), color: seriesColor(i), ...liveSeries(id, WINDOW) }));
-  const base = series.reduce((a, b) => (b.t.length > a.t.length ? b : a), { t: [] }).t;
-  const data = {
-    t: base, step: 1000,
-    series: series.map(s => {
-      const map = new Map(s.t.map((t, k) => [Math.round(t / 500), s.v[k]]));
-      return { id: s.id, name: s.name, color: s.color, avg: base.map(t => map.get(Math.round(t / 500)) ?? null) };
-    }),
-  };
+  const { t, step, values } = alignSeries(ids.map(id => liveSeries(id, WINDOW)));
+  const data = { t, step, series: ids.map((id, i) => ({ id, name: sensorLabel(id), color: seriesColor(i), avg: values[i] })) };
   chart.setData(data, now - WINDOW * 1000, now);
   legendEl.querySelectorAll('.li').forEach(li => { li.querySelector('b').textContent = fmt(type, value(li.dataset.id)); });
 }
