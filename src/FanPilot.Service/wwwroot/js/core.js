@@ -269,6 +269,8 @@ export function fullName(id) {
   const s = S.byId.get(id);
   return s ? `${sensorName(id)} · ${hwShort(s.hardwareName)}` : id;
 }
+/** Keep Cool is on (and fan control isn't paused). */
+export const keepCoolOn = () => !!(S.config?.keepCool && S.config.controlEnabled);
 export function controlName(c) { return c?.name || c?.sensorName || 'Fan'; }
 
 export const unitGroup = type => ({

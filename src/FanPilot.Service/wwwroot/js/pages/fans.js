@@ -1,5 +1,5 @@
-import { S, api, value, fmt, sensorName, sensorLabel, hwShort, toU, fromU, tUnit, deltaToU, deltaFromU, debounce, activeProfile, controlName, clamp, uid, go } from '../core.js';
-import { h, icon, clear, seg, toggle, selectEl, numInput, range, field, menu, toast, guard, confirmDialog, promptDialog, sensorPicker, stateBadge } from '../ui.js';
+import { S, api, value, maxOf, fmt, sensorName, sensorLabel, hwShort, toU, fromU, tUnit, deltaToU, deltaFromU, debounce, activeProfile, keepCoolOn, controlName, clamp, uid, go } from '../core.js';
+import { h, icon, clear, seg, toggle, selectEl, numInput, range, field, menu, toast, guard, confirmDialog, promptDialog, sensorPicker, FAN_ISSUES, fanState, fanBadge, wire } from '../ui.js';
 import { CurveEditor, xyMini } from '../charts.js';
 
 const PRESETS = {
@@ -25,8 +25,8 @@ const DEF = { mode: 'default', manualPercent: 50, curveId: null, minPercent: 0, 
 
 const clone = o => JSON.parse(JSON.stringify(o));
 let root, prof = null, lastSaved = '', editSeq = 0, savedSeq = 0, selCurve = localStorage.getItem('fp.curve'), ctlKey = '';
-let ctlGrid, curvesCard, editor = null, curveLive = null, chipRefs = new Map();
-const ctlRefs = new Map();
+let coolCard, switches = {}, ctlGrid, curvesCard, editor = null, curveLive = null, chipRefs = new Map();
+const ctlRefs = new Map(), sensorRefs = new Map();
 
 // ------------------------------------------------------------------ persistence
 const save = debounce(async () => {
@@ -80,12 +80,13 @@ function header() {
           h('b', { style: { fontSize: '18px' } }, prof.name),
           h('button', { class: 'btn sm', onclick: profMenu }, 'Profiles', icon('chevron', 14)))),
       h('div', { class: 'row', style: { gap: '10px' } },
-        toggle(c.controlEnabled, v => guard(api.post('/api/control/enabled', { enabled: v }), v ? 'Fan control on' : 'Fan control paused — all fans on BIOS'), 'Fan control', 'Pause hands every fan back to the BIOS'),
+        switches.cool = toggle(keepCoolOn(), v => guard(api.post('/api/control/keep-cool', { enabled: v }), v ? 'Keep Cool on' : 'Keep Cool off'), 'Keep Cool', 'FanPilot sets every fan it can control: as quiet as possible while parts stay just below moderate'),
+        switches.control = toggle(c.controlEnabled, v => guard(api.post('/api/control/enabled', { enabled: v }), v ? 'Fan control on' : 'Fan control paused — all fans on BIOS'), 'Fan control', 'Pause hands every fan back to the BIOS'),
         h('button', { class: 'btn', title: 'Spin each fan up in turn to see which fan is which and pair it with its RPM sensor', onclick: () => runAll('identify') }, icon('search', 15), 'Identify all'),
         h('button', { class: 'btn', title: 'Measure where every fan stops and starts, one at a time', onclick: () => runAll('calibrate') }, icon('target', 15), 'Calibrate all'),
         h('button', { class: 'btn', title: 'Hand every fan in this profile back to the BIOS', onclick: allBios }, icon('refresh', 15), 'All to BIOS'))),
     h('div', { class: 'hint', style: { marginTop: '10px' } },
-      'Fans you leave on ', h('b', null, 'BIOS'), ' are never touched — handy when another app (Armoury Crate, iCUE, FanControl) owns them. Safety: managed fans go to 100% if the CPU reaches ',
+      'Fans you leave on ', h('b', null, 'BIOS'), ' are never touched unless Keep Cool is on — handy when another app (Armoury Crate, iCUE, FanControl) owns them. Safety: managed fans go to 100% if the CPU reaches ',
       `${Math.round(toU(c.safety.cpuCritical))}°${tUnit()} or the GPU ${Math.round(toU(c.safety.gpuCritical))}°${tUnit()}.`));
 }
 async function newProfile() {
@@ -138,11 +139,44 @@ async function allBios() {
 }
 
 // ------------------------------------------------------------------ control cards
+const ownedFans = () => new Set(S.tick.controls.map(c => c.pairedFanId).filter(Boolean));
+/** Spinning fans that no output controls and that aren't linked to one. */
+function loneFans() {
+  const known = ownedFans();
+  for (const c of S.tick.controls) for (const id of c.followerFanIds) known.add(id);
+  return S.sensors.filter(s => s.type === 'Fan' && !known.has(s.id) && (maxOf(s.id) || 0) > 0).map(s => s.id);
+}
+/** Changes when the cards must be rebuilt: outputs, names, pairing, links or calibration. */
+const gridKey = () => JSON.stringify([
+  S.tick.controls.map(c => [c.id, controlName(c), c.pairedFanId, c.pairGuessed, c.followerFanIds.map(id => [id, sensorLabel(id)]), S.config.controlMeta?.[c.id]?.calibratedAt]),
+  loneFans().map(id => [id, sensorLabel(id)]),
+]);
+
+/** A fan FanPilot can only read: one that follows `parent`, or one with no known output. */
+function readOnlyCard(id, parent) {
+  const r = { rpm: h('span'), glyph: h('div', { class: 'fan-glyph' }, icon('fan', 18)) };
+  const more = e => menu(e.currentTarget, [
+    { label: 'RPM history', icon: 'history', onClick: () => go('history', { ids: id, range: '6h' }) },
+    parent ? { label: `Unlink from ${controlName(parent)}`, icon: 'x', onClick: () => guard(api.put('/api/config/control-meta', { id: parent.id, followerFanIds: parent.followerFanIds.filter(f => f !== id) }), 'Unlinked') } : null,
+  ], { align: 'right' });
+  sensorRefs.set(id, r);
+  return h('div', { class: 'card ctl readonly' },
+    h('div', { class: 'ctl-top' }, r.glyph,
+      h('div', { class: 'grow', style: { minWidth: 0 } },
+        h('div', { class: 'ellipsis', style: { fontWeight: 600 } }, sensorLabel(id)),
+        h('div', { class: 'ctl-hw ellipsis' }, hwShort(S.byId.get(id)?.hardwareName))),
+      h('span', { class: 'badge' }, parent ? 'Linked' : 'Read only'),
+      h('button', { class: 'btn ghost sm icon', title: 'More', onclick: more }, icon('more', 16))),
+    h('div', { class: 'ctl-big' }, h('div', null, h('div', { class: 'v' }, r.rpm, h('small', null, 'RPM')), h('div', { class: 'lbl' }, 'Speed'))),
+    h('div', { class: 'hint' }, parent
+      ? `Follows ${controlName(parent)}. It has no control of its own: change ${controlName(parent)} and both change.`
+      : "FanPilot can read this fan but not control it. If it's wired to another fan, run Identify on that fan to link the two."));
+}
 function controlCard(c) {
   const d = def(c.id) || { controlId: c.id, ...DEF };
   const meta = S.config.controlMeta?.[c.id] || {};
   const r = {
-    rpm: h('span'), duty: h('span'), target: h('span'), badge: h('span'), live: h('span', { class: 'hint' }),
+    rpm: h('span'), duty: h('span'), target: h('span'), badge: h('span'), live: h('span', { class: 'hint' }), note: h('div', { class: 'ctl-note', hidden: true }),
     glyph: h('div', { class: 'fan-glyph' }, icon('fan', 18)),
   };
   const rename = async () => {
@@ -157,17 +191,28 @@ function controlCard(c) {
   });
   const job = async kind => {
     const msg = kind === 'identify'
-      ? 'FanPilot runs this output at 100%, then 20%, and watches which RPM sensor follows. Takes about 20 seconds.'
+      ? 'FanPilot runs this output at 100%, then 20%, and watches which RPM sensor follows. Other fans that follow it are linked to it. Takes about 20 seconds.'
       : 'FanPilot steps this fan from 100% down to 0% and back up to find where it stops and starts. Takes about 2 minutes. The test stops if anything gets hot.';
     if (!await confirmDialog({ title: `${kind === 'identify' ? 'Identify' : 'Calibrate'} ${controlName(c)}?`, message: msg, confirm: 'Start' })) return;
     guard(api.post(`/api/jobs/${kind}`, { controlId: c.id }), 'Started');
+  };
+  const linkable = s => s.type === 'Fan' && !ownedFans().has(s.id);
+  const link = () => {
+    let ids = null;
+    sensorPicker(card.querySelector('.ctl-name'), {
+      title: 'Which fans follow this one?', selected: c.followerFanIds, filter: linkable,
+      onChange: x => { ids = x; },
+      onClose: () => { if (ids) guard(api.put('/api/config/control-meta', { id: c.id, followerFanIds: ids }), 'Links saved'); },
+    });
   };
   const more = e => menu(e.currentTarget, [
     { label: 'Rename…', icon: 'edit', onClick: rename },
     { label: 'Identify RPM sensor', icon: 'search', onClick: () => job('identify') },
     { label: 'Choose RPM sensor…', icon: 'fan', onClick: () => pair({ currentTarget: card.querySelector('.ctl-name') }) },
     c.pairedFanId && !c.pairGuessed ? { label: 'Clear pairing', icon: 'x', onClick: () => guard(api.put('/api/config/control-meta', { id: c.id, clearPair: true }), 'Pairing cleared') } : null,
-    { label: 'Calibrate (find stop/start speed)', icon: 'target', onClick: () => job('calibrate') },
+    keepCoolOn() || meta.coolExclude ? { label: 'Use in Keep Cool', icon: 'snow', checked: !meta.coolExclude, onClick: () => guard(api.put('/api/config/control-meta', { id: c.id, coolExclude: !meta.coolExclude }), meta.coolExclude ? 'Keep Cool can use this fan' : 'Left out of Keep Cool') } : null,
+    S.sensors.some(linkable) ? { label: 'Choose linked fans…', icon: 'link', onClick: link } : null,
+    { label: 'Calibrate (find stop/start speed)', icon: 'target', disabled: r.calibrate.disabled, onClick: () => job('calibrate') },
     '-',
     c.pairedFanId ? { label: 'RPM history', icon: 'history', onClick: () => go('history', { ids: [c.pairedFanId, c.id].join(','), range: '6h' }) } : null,
   ], { align: 'right' });
@@ -229,7 +274,8 @@ function controlCard(c) {
       h('div', null, h('div', { class: 'v' }, r.rpm, h('small', null, 'RPM')), h('div', { class: 'lbl' }, 'Speed')),
       h('div', null, h('div', { class: 'v' }, r.duty, h('small', null, '%')), h('div', { class: 'lbl' }, 'Duty')),
       r.targetBox = h('div', null, h('div', { class: 'v' }, r.target, h('small', null, '%')), h('div', { class: 'lbl' }, 'Target'))),
-    seg(MODE_OPTS, d.mode, m => {
+    r.cool = h('div', { class: 'hint', hidden: true }, COOL_HINT),
+    r.modes = h('div', { class: 'stack', style: { gap: '12px' } }, seg(MODE_OPTS, d.mode, m => {
       const dd = ensureDef(c.id);
       dd.mode = m;
       if (m === 'curve' && !curveById(dd.curveId)) dd.curveId = prof.curves[0]?.id ?? null;
@@ -237,12 +283,12 @@ function controlCard(c) {
       card.classList.toggle('managed', m !== 'default');
       renderBody();
       renderCurves();
-    }, 'accent'),
-    body, tuning, calib,
+    }, 'accent'), r.note, body),
+    tuning, calib,
     h('div', { class: 'ctl-foot' },
       h('span', { class: 'hint grow ellipsis', title: 'RPM sensor paired with this output' }, icon('fan', 12), ' ', pairLabel),
       !c.pairedFanId || c.pairGuessed ? h('button', { class: 'btn sm', onclick: () => job('identify') }, 'Identify') : null,
-      h('button', { class: 'btn sm', onclick: () => job('calibrate') }, 'Calibrate')));
+      r.calibrate = h('button', { class: 'btn sm', onclick: () => job('calibrate') }, 'Calibrate')));
   ctlRefs.set(c.id, r);
   return card;
 }
@@ -250,33 +296,56 @@ function controlCard(c) {
 function renderControls() {
   clear(ctlGrid);
   ctlRefs.clear();
+  sensorRefs.clear();
   const controls = S.tick.controls;
-  ctlKey = controls.map(c => c.id).join('|');
+  ctlKey = gridKey();
   if (!controls.length) {
     ctlGrid.append(h('div', { class: 'card empty', style: { gridColumn: '1 / -1' } }, icon('fan', 32), h('b', null, 'No controllable fans found'),
       h('div', { class: 'small' }, 'Motherboard fan headers need the service running as administrator with the PawnIO driver installed. GPU fans need a supported NVIDIA or AMD card.')));
-    return;
   }
-  for (const c of controls) ctlGrid.append(controlCard(c));
+  for (const c of controls) {
+    const card = controlCard(c);
+    ctlGrid.append(!c.followerFanIds.length ? card : h('div', { class: 'ctl-link' }, card,
+      h('div', { class: 'follows' }, c.followerFanIds.map(id => h('div', { class: 'follow' }, wire(), readOnlyCard(id, c))))));
+  }
+  for (const id of loneFans()) ctlGrid.append(readOnlyCard(id, null));
+}
+function spin(glyph, rpm) {
+  const spinning = (rpm || 0) > 50;
+  glyph.style.setProperty('--spin', (rpm ? clamp(900 / rpm, 0.18, 2.5) : 1.2) + 's');
+  glyph.style.setProperty('--play', spinning ? 'running' : 'paused');
+  glyph.closest('.ctl').classList.toggle('on', spinning);
 }
 
 function updateControls() {
   for (const c of S.tick.controls) {
     const r = ctlRefs.get(c.id);
     if (!r) continue;
-    r.rpm.textContent = c.rpm == null ? '—' : Math.round(c.rpm).toLocaleString();
+    r.rpm.textContent = c.rpm == null || c.issue === 'no-rpm' ? '—' : Math.round(c.rpm).toLocaleString();
     r.duty.textContent = c.percent == null ? '—' : Math.round(c.percent);
     r.target.textContent = c.target == null ? '' : Math.round(c.target);
     if (r.targetBox) r.targetBox.hidden = c.target == null || c.state === 'bios';
-    const st = c.stalled ? 'stalled' : c.state;
+    const st = fanState(c);
     if (r.badge.dataset.s !== st) {
       r.badge.dataset.s = st;
-      clear(r.badge).append(c.stalled ? h('span', { class: 'badge crit', title: 'The fan reports 0 RPM although it should spin' }, icon('alert', 12), 'Stalled') : stateBadge(c.state));
+      clear(r.badge).append(fanBadge(st));
     }
-    const spinning = (c.rpm || 0) > 50;
-    r.glyph.style.setProperty('--spin', (c.rpm ? clamp(900 / c.rpm, 0.18, 2.5) : 1.2) + 's');
-    r.glyph.style.setProperty('--play', spinning ? 'running' : 'paused');
-    r.glyph.parentElement.parentElement.classList.toggle('on', spinning);
+    const issue = c.issue || '';
+    if ((r.note.dataset.s || '') !== issue) {
+      r.note.dataset.s = issue;
+      r.note.textContent = FAN_ISSUES[issue]?.text || '';
+      r.note.hidden = !issue;
+      r.calibrate.disabled = issue === 'no-rpm';
+      r.calibrate.title = issue === 'no-rpm' ? 'Calibration needs a speed reading. Run Identify to check this output again.' : '';
+    }
+    spin(r.glyph, c.rpm);
+    // Boost, safety and tests take over for a while; keep the card as it is until a lasting state returns.
+    if (['cool', 'bios', 'paused', 'manual', 'curve'].includes(c.state)) {
+      r.cool.hidden = c.state !== 'cool';
+      r.modes.hidden = c.state === 'cool';
+      const text = c.target == null ? 'The graphics card is cool, so it runs this fan itself and can stop it. Keep Cool takes over when the card warms up.' : COOL_HINT;
+      if (r.cool.textContent !== text) r.cool.textContent = text;
+    }
     const d = def(c.id);
     if (d?.mode === 'curve') {
       const lv = S.tick.curves?.[d.curveId];
@@ -284,6 +353,38 @@ function updateControls() {
         ? `Curve says ${Math.round(lv.output)}% at ${Math.round(toU(lv.temp))}°${tUnit()}` : `Curve says ${Math.round(lv.output ?? 0)}%`;
     }
   }
+  for (const [id, r] of sensorRefs) {
+    const rpm = value(id);
+    r.rpm.textContent = rpm == null ? '—' : Math.round(rpm).toLocaleString();
+    spin(r.glyph, rpm);
+  }
+}
+
+// ------------------------------------------------------------------ Keep Cool
+const COOL_HINT = 'Keep Cool sets this fan. Turn it off to use BIOS, Manual or Curve again. The minimum and maximum under Tuning still apply.';
+function updateCool() {
+  const k = keepCoolOn() ? S.tick.keepCool : null;
+  coolCard.hidden = !k;
+  if (!k) return;
+  const deg = v => `${Math.round(toU(v))}°`;
+  const line = p => {
+    const zone = `${deg(p.from)}–${deg(p.to)}`;
+    if (p.temp < p.from) return `cooler than its ${zone} target, so its fans stay slow`;
+    if (p.temp < p.to) return `inside its ${zone} target`;
+    return p.atFullSpeed != null && p.temp - p.atFullSpeed < 3
+      ? `above its ${zone} target, but even full speed would only reach about ${deg(p.atFullSpeed)}`
+      : `above its ${zone} target, so its fans are speeding up`;
+  };
+  const rows = k.parts.map(p => [p.name, deg(p.temp), line(p)]);
+  const foot = !k.fans ? 'No fan to control yet: Keep Cool only uses fans whose speed it can read. Run Identify all to find them.'
+    : k.testing ? `Testing how much ${k.testing} matters by changing its speed for a few minutes.`
+    : `Setting ${k.fans} fan${k.fans === 1 ? '' : 's'}. Now and then it changes one for a few minutes to learn how much that fan matters.`;
+  const key = JSON.stringify([rows, foot, k.resting]);
+  if (coolCard.dataset.key === key) return;
+  coolCard.dataset.key = key;
+  clear(coolCard).append(h('div', { class: 'card-h' }, icon('snow', 16), h('h2', null, 'Keep Cool'), h('span', { class: 'sub' }, 'As quiet as possible with each part in the top third of its cool range')),
+    h('div', { class: 'cool-rows' }, rows.map(([name, temp, text]) => [h('b', null, name), h('b', { class: 'num' }, temp), h('span', { class: 'muted' }, text)])),
+    h('div', { class: 'hint', style: { marginTop: '10px' } }, foot, k.resting ? ' The graphics card is cool, so it runs its own fans and can stop them.' : null));
 }
 
 // ------------------------------------------------------------------ curves
@@ -482,10 +583,12 @@ function render() {
   clear(root);
   ctlGrid = h('div', { class: 'ctl-grid' });
   curvesCard = h('div', { class: 'card' });
-  root.append(header(), ctlGrid, curvesCard);
+  coolCard = h('div', { class: 'card', hidden: true });
+  root.append(header(), coolCard, ctlGrid, curvesCard);
   renderControls();
   renderCurves();
   updateControls();
+  updateCool();
 }
 
 export default {
@@ -497,10 +600,16 @@ export default {
   },
   unmount() { if (editSeq !== savedSeq) save.flush(); editor?.destroy(); editor = null; root = null; curvesCard = null; },
   tick() {
-    if (S.tick.controls.map(c => c.id).join('|') !== ctlKey) { renderControls(); }
+    if (gridKey() !== ctlKey) renderControls();
     updateControls();
+    updateCool();
     updateCurves();
   },
-  config() { reload(false); },
+  config() {
+    reload(false);
+    switches.cool.querySelector('input').checked = keepCoolOn();
+    switches.control.querySelector('input').checked = S.config.controlEnabled;
+    updateCool();
+  },
   meta() { render(); },
 };

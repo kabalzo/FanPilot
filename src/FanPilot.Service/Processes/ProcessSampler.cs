@@ -22,8 +22,8 @@ public sealed class ProcessSampler(ConfigStore config, HistoryStore db, ILogger<
     private static readonly (string Process, string Label)[] FanApps =
     [
         ("FanControl", "FanControl"),
-        ("AsusFanControlService", "ASUS Armoury Crate / Fan Xpert"),
-        ("ArmouryCrate.Service", "ASUS Armoury Crate / Fan Xpert"),
+        ("AsusFanControlService", "ASUS Fan Control service"),
+        ("ArmouryCrate.Service", "ASUS Armoury Crate"),
         ("MSI.CentralServer", "MSI Center"),
         ("ArgusMonitor", "Argus Monitor"),
         ("speedfan", "SpeedFan"),

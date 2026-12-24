@@ -24,6 +24,7 @@ public sealed class LiveState
     public IReadOnlyList<ControlStatus> Controls { get; init; } = [];
     public IReadOnlyDictionary<string, CurveLive> Curves { get; init; } = new Dictionary<string, CurveLive>();
     public SafetyStatus Safety { get; init; } = new();
+    public KeepCoolStatus? KeepCool { get; init; }
     public IReadOnlyList<ActiveAlert> Alerts { get; init; } = [];
     public DateTimeOffset? BoostUntil { get; init; }
     public JobStatus? Job { get; init; }
@@ -213,6 +214,7 @@ public sealed class Engine : IHostedService, IDisposable
                         Controls = controls,
                         Curves = _fans.CurveLive,
                         Safety = _fans.Safety,
+                        KeepCool = _fans.Cool,
                         Alerts = alerts,
                         BoostUntil = _fans.BoostUntil,
                         Job = _fans.Job,

@@ -128,7 +128,7 @@ a:hover { text-decoration: underline; }
 .rail-foot { padding: 10px; border-radius: 10px; background: var(--surface-2); font-size: 12px; color: var(--text-2); display: grid; gap: 4px; }
 .rail-foot b { color: var(--text); font-weight: 600; }
 
-.main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.main { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
 .topbar {
   display: flex; align-items: center; gap: 10px;
   height: 56px; padding: 0 20px; flex: none;
@@ -148,12 +148,14 @@ a:hover { text-decoration: underline; }
   .nav-item { justify-content: center; padding: 10px 0; }
   .brand { justify-content: center; padding: 4px 0 16px; }
 }
+@media (max-width: 480px) { .topbar .boost-btn span { display: none; } }
 @media (max-width: 640px) {
   .shell { flex-direction: column-reverse; }
   .rail { width: 100%; flex-direction: row; padding: 6px; border-right: 0; border-top: 1px solid var(--border); justify-content: space-around; }
   .brand, .rail-spacer { display: none; }
   .nav-item.active::before { display: none; }
   .topbar { padding: 0 12px; height: 50px; }
+  .topbar .cool-btn span { display: none; }
   .page { padding: 12px; }
   .banners { padding: 0 12px; }
 }
@@ -344,18 +346,38 @@ input[type=range]:disabled { opacity: .45; cursor: default; }
 .fan-row .meta { grid-column: 2 / 4; display: flex; align-items: center; gap: 10px; font-size: 12px; color: var(--text-3); }
 .fan-row .meta .meter { flex: 1; }
 .fan-row.idle { opacity: .55; }
+/* A fan and the ones that follow it, joined by a wire */
+.fan-row.linked { grid-template-columns: 34px minmax(0, 1fr) minmax(0, 1.4fr); }
+.fan-row.linked .rpm { text-align: left; }
+.follows { display: grid; gap: 14px; min-width: 0; }
+.follow { display: grid; grid-template-columns: 44px minmax(0, 1fr); align-items: center; }
+.fan-row .follow { gap: 8px; }
+.wire { color: var(--text-2); display: block; }
+.readonly { opacity: .6; }
 .fan-glyph { width: 30px; height: 30px; border-radius: 9px; display: grid; place-items: center; background: var(--surface-2); color: var(--text-2); }
 .fan-glyph svg { animation: spin var(--spin, 0s) linear infinite; animation-play-state: var(--play, paused); }
 .fan-row.on .fan-glyph, .ctl.on .fan-glyph { background: var(--accent-softer); color: var(--accent); }
 @keyframes spin { to { transform: rotate(360deg); } }
 .spin-slow { animation: spin 2.4s linear infinite; color: var(--accent); }
 
-.ctl-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(330px, 1fr)); gap: 14px; }
-.ctl { display: grid; gap: 12px; transition: border-color .2s; }
+.ctl-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(330px, 1fr)); gap: 14px; grid-auto-flow: dense; container: fans / inline-size; }
+.cool-rows { display: grid; grid-template-columns: max-content max-content minmax(0, 1fr); gap: 6px 14px; }
+.ctl-link { grid-column: span 2; display: grid; grid-template-columns: calc(50% - 7px) minmax(0, 1fr); }
+.ctl-link .follows { align-content: center; }
+@container fans (max-width: 673px) { /* one column: the wire runs down instead of across */
+  .ctl-link { grid-column: auto; grid-template-columns: minmax(0, 1fr); }
+  .ctl-link .follow { grid-template-columns: minmax(0, 1fr); }
+  .ctl-link .wire { transform: rotate(90deg); margin: 10px auto; }
+}
+.ctl { display: grid; gap: 12px; align-content: start; transition: border-color .2s; }
 .ctl.managed { border-color: color-mix(in srgb, var(--accent) 35%, var(--border)); }
 .ctl .ctl-top { display: flex; align-items: flex-start; gap: 12px; }
 .ctl .ctl-name { font-weight: 600; cursor: text; border-radius: 4px; padding: 0 2px; margin: 0 -2px; }
 .ctl .ctl-name:hover { background: var(--surface-2); }
+.ctl.readonly { align-content: start; }
+.ctl.readonly .hint, .ctl.readonly .ctl-hw, .ctl.readonly .lbl { color: var(--text-2); }
+.ctl.readonly.on .fan-glyph { background: var(--surface-2); color: var(--text-2); }
+.ctl .ctl-note { font-size: 12px; color: var(--text-2); background: var(--surface-2); border-radius: 8px; padding: 8px 10px; }
 .ctl .ctl-hw { font-size: 12px; color: var(--text-3); }
 .ctl .ctl-big { display: flex; gap: 22px; align-items: baseline; }
 .ctl .ctl-big .v { font: 600 26px var(--font-display); font-variant-numeric: tabular-nums; }

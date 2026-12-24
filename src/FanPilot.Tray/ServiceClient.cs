@@ -5,7 +5,7 @@ using System.Text.Json;
 namespace FanPilot.Tray;
 
 internal sealed record ProfileRef(string Id, string Name);
-internal sealed record CommonInfo(ProfileRef? Profile, List<ProfileRef>? Profiles, bool ControlEnabled, string? Unit, string? Theme, string? Accent);
+internal sealed record CommonInfo(ProfileRef? Profile, List<ProfileRef>? Profiles, bool ControlEnabled, bool KeepCool, string? Unit, string? Theme, string? Accent);
 internal sealed record SafetyInfo(bool Active, string? Reason);
 internal sealed record IconInfo(string Id, string Label, string Text, string Type, float? C, float Value, int Sev);
 internal sealed record ItemInfo(string Id, string Label, string Text, string Type, float? C, double? Pct, string? Sub, int Sev);

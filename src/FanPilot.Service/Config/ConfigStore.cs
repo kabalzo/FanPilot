@@ -116,6 +116,8 @@ public sealed class ConfigStore
         c.TempRanges = Hardware.TempBands.Normalize(c.TempRanges);
         c.SensorPrefs ??= new();
         c.ControlMeta ??= new();
+        c.CoolFits = (c.CoolFits ?? new()).Where(x => x.Value != null && double.IsFinite(x.Value.F) && double.IsFinite(x.Value.Sd))
+            .ToDictionary(x => x.Key, x => new CoolFit { F = Clamp(x.Value.F, 0.005, 0.5), Sd = Clamp(x.Value.Sd, 0.01, 0.5), N = Math.Max(0, x.Value.N) });
         c.DashboardSensors ??= new();
         c.TraySensors ??= new();
         c.Alerts ??= new();

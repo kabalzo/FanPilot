@@ -342,6 +342,7 @@ internal sealed class FlyoutForm : Form
         var parts = new List<string>();
         if (!s.Common.ControlEnabled) parts.Add("Fan control paused");
         else parts.Add(s.Managed == 0 ? "All fans on BIOS control" : $"{s.Managed} fan{(s.Managed == 1 ? "" : "s")} managed");
+        if (s.Common.KeepCool && s.Common.ControlEnabled) parts.Add("Keep Cool");
         if (s.BoostUntil is long until)
         {
             var left = DateTimeOffset.FromUnixTimeMilliseconds(until) - DateTimeOffset.UtcNow;

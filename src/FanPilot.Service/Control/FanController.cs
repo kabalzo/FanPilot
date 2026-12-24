@@ -19,7 +19,12 @@ public sealed class FanController
         public DateTimeOffset KickUntil;
         public DateTimeOffset? StallSince;
         public bool Stalled;
+        public string? FanId;
+        public int SpinTicks;
+        public DateTimeOffset? SilentSince;
+        public bool Silent;
         public bool WriteFailed;
+        public bool Overridden;
     }
 
     private readonly ConfigStore _config;
@@ -27,6 +32,7 @@ public sealed class FanController
     private readonly ILogger _log;
     private readonly Dictionary<string, Rt> _rt = new();
     private readonly CurveEngine _curves = new();
+    private readonly KeepCool _cool = new();
     private FanJob? _job;
     private bool _safety;
     private string? _safetyReason;
@@ -40,6 +46,7 @@ public sealed class FanController
     public SafetyStatus Safety => new() { Active = _safety, Reason = _safetyReason, Since = _safetySince };
     public Dictionary<string, CurveLive> CurveLive => _curves.Live;
     public JobStatus? Job => _job?.Status();
+    public KeepCoolStatus? Cool => _cool.Status;
 
     public FanController(ConfigStore config, Journal events, ILogger log)
     {
@@ -75,7 +82,9 @@ public sealed class FanController
         string? paired = PairedFan(cfg, hw, controlId, out _);
         if (kind == "calibrate" && paired == null)
             throw new InvalidOperationException("Pair this control with an RPM sensor first (use Identify).");
-        return Begin(new FanJob(kind, controlId, DisplayName(cfg, hw, controlId), paired));
+        if (kind == "calibrate" && _rt.TryGetValue(controlId, out var rt) && rt.Silent)
+            throw new InvalidOperationException("This output reports no fan speed, so there is nothing to calibrate. Run Identify to check it again.");
+        return Begin(new FanJob(kind, controlId, DisplayName(cfg, hw, controlId), paired) { NativeFan = GuessPair(hw, controlId) });
     }
 
     /// <summary>
@@ -129,6 +138,7 @@ public sealed class FanController
             if (item.Kind == "calibrate" && paired == null) continue; // identify found no fan on this output
             var job = new FanJob(item.Kind, item.ControlId, DisplayName(cfg, hw, item.ControlId), paired)
             {
+                NativeFan = GuessPair(hw, item.ControlId),
                 BatchKind = _batchKind,
                 BatchIndex = item.Position,
                 BatchTotal = _batchTotal,
@@ -139,7 +149,7 @@ public sealed class FanController
         {
             string verb = _batchKind == "identify" ? "Identified" : "Calibrated";
             _events.Add("info", "fan", $"{verb} {_batchOk} of {_batchTotal} fan outputs" +
-                (_batchTotal - _batchOk > 0 ? $"; {_batchTotal - _batchOk} had no fan responding (empty header, or controlled by firmware or another app)." : "."));
+                (_batchTotal - _batchOk > 0 ? $"; {_batchTotal - _batchOk} had no fan speed to follow (empty header, a fan that doesn't report its speed, or controlled by firmware or another app)." : "."));
             _batchTotal = 0;
         }
         return null;
@@ -167,6 +177,23 @@ public sealed class FanController
 
         bool boost = BoostUntil is { } bu && bu > now;
         if (BoostUntil is { } b2 && b2 <= now) BoostUntil = null;
+
+        Dictionary<string, double?>? cool = null;
+        if (cfg.KeepCool && cfg.ControlEnabled)
+        {
+            cool = _cool.Tick(cfg, hw, CoolFans(cfg, hw), Get, dt, hold: boost || _safety || _job is { IsRunning: true });
+            if (_cool.Learned is { } fit) _config.Mutate(c => c.CoolFits[fit.Key] = fit.Fit);
+            if (_cool.SteadyFound is { } steady)
+            {
+                _config.Mutate(c =>
+                {
+                    foreach (var cid in steady.Ids)
+                        if (c.ControlMeta.TryGetValue(cid, out var m)) m.SteadyMin = steady.Percent;
+                });
+                _events.Add("info", "fan", $"{steady.Name} kept stopping and restarting at lower speeds, so Keep Cool won't go below {steady.Percent:0}%.");
+            }
+        }
+        else if (_cool.Status != null) _cool.Reset();
 
         var result = new List<ControlStatus>(hw.Controls.Count);
         bool anyLost = false;
@@ -196,6 +223,18 @@ public sealed class FanController
             {
                 state = "paused";
             }
+            else if (cool != null && cool.TryGetValue(id, out var cp))
+            {
+                state = "cool";
+                target = cp;
+                bypassRamp = true;
+                if (_cool.SensorLost(id))
+                {
+                    state = "sensor-lost";
+                    anyLost = true;
+                    if (cfg.Safety.FullSpeedOnSensorLoss) target = 100;
+                }
+            }
             else if (mode == "manual")
             {
                 target = def!.ManualPercent;
@@ -221,7 +260,7 @@ public sealed class FanController
                 state = "bios";
             }
 
-            if (target != null && _safety && (state is "manual" or "curve" or "sensor-lost"))
+            if (_safety && (target != null || state == "cool") && (state is "manual" or "curve" or "cool" or "sensor-lost"))
             {
                 target = 100;
                 state = "safety";
@@ -252,11 +291,11 @@ public sealed class FanController
                 p = Math.Clamp(pv, pv <= 0 && lo <= 0 ? 0 : lo, hi);
             }
 
-            Apply(ctl, id, rt, p, now, cfg, hw);
+            Apply(ctl, id, rt, p, duty, now, cfg, hw);
 
             var paired = PairedFan(cfg, hw, id, out var guessed);
             var rpm = paired != null ? Get(paired) : null;
-            DetectStall(cfg, hw, id, rt, rpm, now);
+            var issue = CheckFan(cfg, hw, id, rt, paired, rpm, duty, now);
 
             var sensorName = hw.Index.TryGetValue(id, out var si) ? hw.Sensors[si].Name : id;
             result.Add(new ControlStatus
@@ -276,12 +315,14 @@ public sealed class FanController
                 HwMin = SafeGet(() => ctl.MinSoftwareValue, 0f),
                 HwMax = SafeGet(() => ctl.MaxSoftwareValue, 100f),
                 Stalled = rt.Stalled,
+                Issue = issue,
+                FollowerFanIds = cfg.ControlMeta.GetValueOrDefault(id)?.FollowerFanIds?.Where(f => f != paired && hw.Index.ContainsKey(f)).ToList() ?? [],
             });
         }
 
         if (anyLost && !_lostReported)
         {
-            _events.Add("warning", "sensor", "A fan curve lost its temperature sensor" + (cfg.Safety.FullSpeedOnSensorLoss ? " — affected fans set to 100%." : "."));
+            _events.Add("warning", "sensor", "A fan lost the temperature sensor it follows" + (cfg.Safety.FullSpeedOnSensorLoss ? " — affected fans set to 100%." : "."));
             _lostReported = true;
         }
         else if (!anyLost) _lostReported = false;
@@ -290,12 +331,20 @@ public sealed class FanController
         return result;
     }
 
+    /// <summary>Fans Keep Cool may drive: those that have been seen spinning and weren't found to ignore their output.</summary>
+    private HashSet<string> CoolFans(AppConfig cfg, HardwareMonitor hw) => hw.Controls.Keys.Where(id =>
+        cfg.ControlMeta.TryGetValue(id, out var m) && !m.CoolExclude && !m.NoReaction && m.SeenFanId != null && m.SeenFanId == PairedFan(cfg, hw, id, out _)).ToHashSet();
+
     private static float SafeGet(Func<float> f, float fallback)
     {
         try { var v = f(); return float.IsFinite(v) ? v : fallback; } catch { return fallback; }
     }
 
-    private void Apply(IControl ctl, string id, Rt rt, double? p, DateTimeOffset now, AppConfig cfg, HardwareMonitor hw)
+    /// <summary>
+    /// Writes the duty when it changes, and again when the hardware no longer has it. The fan chip loses its settings while the PC
+    /// sleeps, hibernates or is shut down with Fast Startup, yet this process carries on afterwards as if nothing happened.
+    /// </summary>
+    private void Apply(IControl ctl, string id, Rt rt, double? p, float? duty, DateTimeOffset now, AppConfig cfg, HardwareMonitor hw)
     {
         if (p is not double value)
         {
@@ -306,16 +355,25 @@ public sealed class FanController
                 rt.Software = false;
                 rt.Last = null;
                 rt.KickUntil = default;
+                rt.Overridden = false;
             }
             return;
         }
 
         var v = (float)Math.Round(value, 1);
-        if (!rt.Software || rt.Last is null || Math.Abs(v - rt.Last.Value) >= 0.5 || (now - rt.LastWrite).TotalSeconds >= 5)
+        double age = Math.Abs((now - rt.LastWrite).TotalSeconds); // the clock may be set back
+        bool overridden = rt.Software && age >= 5 && duty is float actual && rt.Last is double last && Math.Abs(actual - last) > 3;
+        if (overridden && !rt.Overridden)
+            _log.LogInformation("{Name} is at {Actual:0}% instead of {Value:0}%; setting it again", DisplayName(cfg, hw, id), duty, v);
+        if (overridden || age >= 5) rt.Overridden = overridden;
+
+        bool unsent = Math.Abs(v - ctl.SoftwareValue) >= 0.05; // small steps add up
+        if (!rt.Software || rt.Last is null || Math.Abs(v - rt.Last.Value) >= 0.5 || overridden || age >= (unsent ? 5 : 30))
         {
             try
             {
-                ctl.SetSoftware(v);
+                // LibreHardwareMonitor drops a value equal to its last one, so repeat it with the smallest possible difference.
+                ctl.SetSoftware(rt.Software && ctl.SoftwareValue == v ? MathF.BitIncrement(v) : v);
                 if (!rt.Software) _log.LogInformation("Taking control of {Name} ({Id})", DisplayName(cfg, hw, id), id);
                 rt.Software = true;
                 rt.LastWrite = now;
@@ -334,25 +392,65 @@ public sealed class FanController
         rt.Last = value;
     }
 
-    private void DetectStall(AppConfig cfg, HardwareMonitor hw, string id, Rt rt, float? rpm, DateTimeOffset now)
+    /// <summary>
+    /// Detects stalls and returns the <see cref="ControlStatus.Issue"/>. Only a fan that has been seen spinning can stall:
+    /// a header that never reported a speed is empty, or its fan has no speed signal (hub, splitter, separate power).
+    /// </summary>
+    private string? CheckFan(AppConfig cfg, HardwareMonitor hw, string id, Rt rt, string? paired, float? rpm, float? duty, DateTimeOffset now)
     {
-        if (rt.Software && rt.Last >= 40 && rpm is float r && now > rt.KickUntil && _job?.ControlId != id)
+        if (rt.FanId != paired)
         {
-            if (r < 50)
+            rt.FanId = paired;
+            rt.SpinTicks = 0;
+            rt.SilentSince = rt.StallSince = null;
+            rt.Silent = rt.Stalled = false;
+        }
+        var meta = cfg.ControlMeta.GetValueOrDefault(id);
+        bool noReaction = meta?.NoReaction == true;
+        bool seen = paired != null && meta?.SeenFanId == paired;
+
+        if (rpm >= 50)
+        {
+            if (rt.Stalled) _events.Add("info", "stall", $"{DisplayName(cfg, hw, id)} is spinning again.");
+            rt.SilentSince = rt.StallSince = null;
+            rt.Silent = rt.Stalled = false;
+            // A few readings in a row, so a single glitch doesn't count. Remembered across restarts.
+            if (!seen && ++rt.SpinTicks >= 3)
+                _config.Mutate(c => (c.ControlMeta.TryGetValue(id, out var x) ? x : c.ControlMeta[id] = new ControlMeta()).SeenFanId = paired);
+            return noReaction ? "no-reaction" : null;
+        }
+
+        rt.SpinTicks = 0;
+        bool testing = _job is { IsRunning: true } job && job.ControlId == id;
+        if (seen && rpm != null && rt.Software && rt.Last >= 40 && now > rt.KickUntil && !testing)
+        {
+            rt.StallSince ??= now;
+            if (!rt.Stalled && (now - rt.StallSince.Value).TotalSeconds >= 15)
             {
-                rt.StallSince ??= now;
-                if (!rt.Stalled && (now - rt.StallSince.Value).TotalSeconds >= 15)
-                {
-                    rt.Stalled = true;
-                    _events.Add("critical", "stall", $"{DisplayName(cfg, hw, id)} reports 0 RPM at {rt.Last:0}% — fan may be stalled or disconnected.");
-                }
-                return;
+                rt.Stalled = true;
+                _events.Add("critical", "stall", $"{DisplayName(cfg, hw, id)} reports 0 RPM at {rt.Last:0}% — fan may be stalled or disconnected.");
             }
         }
-        if (rt.Stalled) _events.Add("info", "stall", $"{DisplayName(cfg, hw, id)} is spinning again.");
-        rt.StallSince = null;
-        rt.Stalled = false;
+        else
+        {
+            rt.StallSince = null;
+            rt.Stalled = false;
+        }
+        if (seen) return null;
+
+        // Below 40% a fan may simply be off (zero-RPM mode), so silence only counts while the output is clearly driven.
+        if (rpm != null && duty >= 40)
+        {
+            rt.SilentSince ??= now;
+            if ((now - rt.SilentSince.Value).TotalSeconds >= 15) rt.Silent = true;
+        }
+        else rt.SilentSince = null;
+        return rt.Silent || noReaction ? "no-rpm" : null;
     }
+
+    private static string FanName(AppConfig cfg, HardwareMonitor hw, string fanId) =>
+        cfg.SensorPrefs.TryGetValue(fanId, out var sp) && !string.IsNullOrWhiteSpace(sp.Name) ? sp.Name!
+        : hw.Index.TryGetValue(fanId, out var i) ? hw.Sensors[i].Name : fanId;
 
     public static string DisplayName(AppConfig cfg, HardwareMonitor hw, string controlId)
     {
@@ -441,7 +539,7 @@ public sealed class FanController
         var fanIds = hw.Sensors.Where(s => s.Type == "Fan").Select(s => s.Id).ToList();
         job.Advance(now, fanIds, get);
         if (job.IsRunning) return;
-        OnJobFinished(job);
+        OnJobFinished(job, hw);
         if (_batchTotal == 0) return;
         // Count each output once, on its last step: identify for "identify all", calibrate for "calibrate all".
         if (job.Kind == _batchKind)
@@ -451,23 +549,31 @@ public sealed class FanController
         StartNext(hw);
     }
 
-    private void OnJobFinished(FanJob job)
+    private void OnJobFinished(FanJob job, HardwareMonitor hw)
     {
         if (job.State != "done") return;
         if (job.Kind == "identify")
         {
+            var cfg = _config.Current;
+            // Fans that reacted too and have no output of their own are wired to this one.
+            var owned = hw.Controls.Keys.Where(k => k != job.ControlId).Select(k => PairedFan(cfg, hw, k, out _)).ToHashSet();
+            var followers = job.ResultAlsoReacted.Where(f => !owned.Contains(f)).ToList();
+            _config.Mutate(c =>
+            {
+                ControlMeta.SetFollowers(c, job.ControlId, followers);
+                var m = c.ControlMeta[job.ControlId];
+                m.NoReaction = job.ResultPairedFan == null;
+                if (job.ResultPairedFan != null) m.PairedFanId = job.ResultPairedFan;
+            });
             if (job.ResultPairedFan is { } fan)
             {
-                _config.Mutate(c =>
-                {
-                    var m = c.ControlMeta.TryGetValue(job.ControlId, out var x) ? x : c.ControlMeta[job.ControlId] = new ControlMeta();
-                    m.PairedFanId = fan;
-                });
                 _events.Add("info", "fan", $"{job.ControlName} is paired with fan sensor {fan}.");
+                if (followers.Count > 0)
+                    _events.Add("info", "fan", $"{job.ControlName} also drives {string.Join(", ", followers.Select(f => FanName(cfg, hw, f)))}.");
             }
             else
             {
-                _events.Add("warning", "fan", $"{job.ControlName}: no fan responded. The header may be empty or controlled by firmware/another app.");
+                _events.Add("warning", "fan", $"{job.ControlName}: no fan speed changed. The header may be empty, its fan may not report a speed, or firmware/another app controls it.");
             }
         }
         else
@@ -478,6 +584,7 @@ public sealed class FanController
                 m.Calibration = job.Points.ToList();
                 m.StopPercent = job.StopPercent;
                 m.StartPercent = job.StartPercent;
+                m.SteadyMin = null;
                 m.CalibratedAt = DateTimeOffset.UtcNow;
             });
             _events.Add("info", "fan", $"Calibrated {job.ControlName}: stops below {job.StopPercent?.ToString("0") ?? "—"}%, starts at {job.StartPercent?.ToString("0") ?? "—"}%, max {job.Points.Select(p => p.Rpm).DefaultIfEmpty(0).Max():0} RPM.");
@@ -521,7 +628,11 @@ internal sealed class FanJob
     public string? Message { get; private set; }
     public bool IsRunning => State == "running";
     public double CurrentPercent => _step >= 0 && _step < _plan.Count ? _plan[_step].Pct : 100;
+    /// <summary>The sensor on the same header as the output; preferred over a follower that reacts just as well.</summary>
+    public string? NativeFan { get; init; }
     public string? ResultPairedFan { get; private set; }
+    /// <summary>Other sensors that slowed down together with the paired one.</summary>
+    public List<string> ResultAlsoReacted { get; private set; } = new();
     public List<CalibrationPoint> Points { get; } = new();
     public double? StopPercent { get; private set; }
     public double? StartPercent { get; private set; }
@@ -578,7 +689,7 @@ internal sealed class FanJob
             if (!up && _step == 0 && rpm < 50)
             {
                 // Nothing spins at 100%: an empty header (or one the firmware/another app holds). Don't sweep it.
-                Finish("failed", "No fan is spinning on this output at 100%.");
+                Finish("failed", "This output reports no fan speed at 100%, so it can't be calibrated.");
                 return;
             }
             if (!up)
@@ -613,12 +724,16 @@ internal sealed class FanJob
         {
             var hi = _readings[0];
             var lo = _readings[1];
-            var best = hi.Keys
+            var reacted = hi.Keys
                 .Select(k => (k, d: hi[k] - lo.GetValueOrDefault(k), rel: hi[k] > 0 ? (hi[k] - lo.GetValueOrDefault(k)) / hi[k] : 0))
                 .Where(x => x.d > 150 && x.rel > 0.2)
-                .OrderByDescending(x => x.d)
-                .FirstOrDefault();
+                .OrderByDescending(x => x.k == NativeFan)
+                .ThenByDescending(x => x.d)
+                .ToList();
+            var best = reacted.FirstOrDefault();
             ResultPairedFan = best.k;
+            // Wired together means slowing down about as much; a smaller drop is another fan reacting to temperature.
+            ResultAlsoReacted = reacted.Skip(1).Where(x => x.rel >= best.rel * 0.6).Select(x => x.k).ToList();
             Message = best.k != null ? $"Found it: RPM dropped by {best.d:0} when slowed down." : "No RPM sensor reacted to this control.";
         }
         else if (Kind == "calibrate")

@@ -41,8 +41,8 @@ internal static class IconRenderer
                 var r = path.GetBounds();
                 if (r.Width > 0 && r.Height > 0)
                 {
-                    // Fill most of the badge; let digits stretch a little taller than their natural shape for legibility.
-                    float maxW = size * 0.90f, maxH = size * 0.70f;
+                    // Leave a clear margin inside the badge; let digits stretch a little taller than their natural shape for legibility.
+                    float maxW = size * 0.78f, maxH = size * 0.58f;
                     float sy = maxH / r.Height;
                     float sx = Math.Min(maxW / r.Width, sy * 1.12f);
                     using var m = new Matrix();

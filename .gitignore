@@ -5,3 +5,4 @@ dist/
 *.user
 *.suo
 tools/nssm.exe
+/FanPilot-Setup.exe

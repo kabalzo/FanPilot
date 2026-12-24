@@ -59,6 +59,7 @@ const P = {
   check: '<path d="M20 6L9 17l-5-5"/>',
   x: '<path d="M18 6L6 18M6 6l12 12"/>',
   chevron: '<path d="M6 9l6 6 6-6"/>',
+  snow: '<path d="M12 2v20M3.3 7l17.4 10M20.7 7L3.3 17"/><path d="M9.5 3.5L12 6l2.5-2.5M9.5 20.5L12 18l2.5 2.5M2.9 10.6l3.4-.9-.9-3.4M21.1 13.4l-3.4.9.9 3.4M2.9 13.4l3.4.9-.9 3.4M21.1 10.6l-3.4-.9.9-3.4"/>',
   wind: '<path d="M9.59 4.59A2 2 0 1 1 11 8H2m10.59 11.41A2 2 0 1 0 14 16H2m15.73-8.27A2.5 2.5 0 1 1 19.5 12H2"/>',
   shield: '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>',
   download: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/>',
@@ -67,6 +68,7 @@ const P = {
   play: '<path d="M6 4l14 8-14 8V4z"/>',
   alert: '<path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><path d="M12 9v4M12 17h.01"/>',
   info: '<circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/>',
+  link: '<path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7"/><path d="M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7"/>',
   ok: '<path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><path d="M22 4L12 14.01l-3-3"/>',
   target: '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1.5"/>',
   snapL: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M12 4v16"/><path d="M5.5 7h4M5.5 10h4" opacity=".7"/>',
@@ -349,11 +351,30 @@ export function procCell(name, desc, instances = 1) {
 
 export function stateBadge(state) {
   const map = {
-    bios: ['BIOS', ''], paused: ['Paused', ''], manual: ['Manual', 'accent'], curve: ['Curve', 'accent'],
+    bios: ['BIOS', ''], paused: ['Paused', ''], manual: ['Manual', 'accent'], curve: ['Curve', 'accent'], cool: ['Keep Cool', 'accent'],
     safety: ['Safety 100%', 'crit'], boost: ['Boost', 'warn'], calibrating: ['Calibrating', 'warn'], 'sensor-lost': ['Sensor lost', 'crit'],
   };
   const [label, cls] = map[state] || [state, ''];
   return h('span', { class: `badge ${cls}` }, h('span', { class: 'dot' }), label);
+}
+
+/** Why a fan output has no usable reading or control (ControlStatus.issue from the service). */
+export const FAN_ISSUES = {
+  'no-rpm': { label: 'No RPM signal', cls: '', text: "No fan speed comes back from this output, so FanPilot can't tell if it controls a fan. It may be empty, or its fans may run from a hub. To test it, set Manual to 100%, then 30%, and listen." },
+  'no-reaction': { label: "Can't be controlled", cls: 'warn', text: "This fan spins, but its speed didn't change when Identify tested this output. Firmware, another app or a fixed power feed sets its speed." },
+};
+/** What a fan's badge shows: a stall first, then a running test, then an issue, then who controls it. */
+export const fanState = c => (c.stalled ? 'stalled' : c.issue && c.state !== 'calibrating' ? c.issue : c.state);
+export function fanBadge(state) {
+  if (state === 'stalled') return h('span', { class: 'badge crit', title: 'This fan was spinning before, but now reports 0 RPM although it should run' }, icon('alert', 12), 'Stalled');
+  const i = FAN_ISSUES[state];
+  return i ? h('span', { class: `badge ${i.cls}`, title: i.text }, icon(i.cls ? 'alert' : 'info', 12), i.label) : stateBadge(state);
+}
+/** A slack cable ending in an arrowhead: from a fan to one that follows it. */
+export function wire() {
+  const t = document.createElement('template');
+  t.innerHTML = '<svg class="wire" viewBox="0 0 44 24" width="44" height="24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="4" cy="10" r="2.4" fill="currentColor" stroke="none"/><path d="M4 10C12 10 13 18 21 18S30 10 39 10"/><path d="M34.5 5.5 39.5 10l-5 4.5"/></svg>';
+  return t.content.firstChild;
 }
 
 // ------------------------------------------------------------------ temperature colours

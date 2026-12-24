@@ -40,7 +40,7 @@ Download **`FanPilot-Setup.exe`** from [Releases](https://github.com/kabalzo/Fan
 the administrator prompt. One program does everything:
 
 * **Not installed:** installs FanPilot.
-* **An older version installed** (including one set up with `install.bat`): upgrades it.
+* **An older version installed** (including one set up with the old `install.bat`): upgrades it.
   Your fan profiles, settings and history are kept.
 * **The same version installed:** offers **Repair** or **Uninstall**.
 * **A newer version installed:** refuses to downgrade unless you add `/ALLOWDOWNGRADE`.
@@ -88,9 +88,6 @@ Exit codes:
 The uninstaller can also be run directly:
 `"C:\Program Files\FanPilot\unins000.exe" /VERYSILENT [/PURGE]`.
 
-### Without the installer
-`install.bat` and `uninstall.bat` in `dist\FanPilot` do the same with plain batch files and NSSM.
-
 ---
 
 ## Using it
@@ -101,7 +98,7 @@ The uninstaller can also be run directly:
 | Hover the icon | Tooltip: profile, CPU/GPU temperature, the busiest fans, any alert. The icon stays free to click and drag. |
 | Click | Opens the live panel: temperatures, fan speeds with duty %, load, power and active alerts, with **Open dashboard / Fans / History** buttons. Click anywhere else or press Esc to close it. |
 | Double-click | Open the dashboard |
-| Right-click | Window layouts, switch profile, Boost (full speed for 5/15/60 min), pause fan control, restart service, start with Windows |
+| Right-click | Window layouts, switch profile, Boost (full speed for 5/15/60 min), Keep Cool, pause fan control, restart service, start with Windows |
 
 The icon shows the CPU temperature by default. You can choose any sensor for the icon, and
 which sensors the panel lists, in **Settings → Tray**, or with **Show in tray** on any sensor in
@@ -159,6 +156,11 @@ FanPilot.exe --exit
 * **Fans**:
   * **Profiles** (e.g. Quiet, Gaming) that you switch with one click.
   * Each fan uses one of three modes: **BIOS**, **Manual %** or **Curve**.
+  * **Keep Cool** (top bar, Fans page or tray menu) sets every fan FanPilot can control, as quietly as it can, while keeping each part in the top third of its cool range, just below moderate. With the default CPU range that is 48–60 °C.
+    * It starts from an estimate of how much each fan cools each part. While the load is steady it changes one fan for a few minutes to measure that, and remembers the result.
+    * Under heavy load "cool" may be out of reach at any speed. It then stops speeding fans up where more noise would hardly cool anything, until a part gets close to hot.
+    * Only fans with a confirmed RPM sensor are used, so run **Identify all** first. Keep Cool never stops a fan, but while a graphics card is cool it lets the card run its own fans, which many cards stop. It takes over when the card warms up or runs them faster than needed. If a fan keeps stopping and restarting at a low speed, Keep Cool raises that fan's minimum until it runs steadily and remembers it. Pumps stay at 60 % or more, and each fan's minimum and maximum apply. Leave a fan out with **⋯ → Use in Keep Cool**.
+    * Turning it off gives every fan its own mode back.
   * Curve types:
     * **Graph**: drag the points.
     * **Linear**
@@ -169,6 +171,8 @@ FanPilot.exe --exit
   * A curve can follow one or more sensors (using their max, average or min) and has hysteresis and response-time smoothing.
   * Per-fan settings: min/max %, offset, **zero-RPM below X%**, **start boost**, and ramp-up/down limits.
   * **Calibrate** measures each fan's RPM at every duty and finds its stop and start points. **Identify** spins one fan up so you can find it in the case. **Pair** links a fan output to its RPM sensor automatically.
+  * **Linked fans**: a fan with no control of its own (such as CPU_OPT, which follows CPU_FAN) is shown greyed out next to the fan it follows, joined by a wire. **Identify** finds these links. You can also set them with **⋯ → Choose linked fans**.
+  * **No RPM signal** means an output is driven but no fan speed has ever been read from it: the header is empty, or its fans run from a hub or don't report a speed. **Can't be controlled** means a fan spins but didn't react when Identify tested its output.
   * **Identify all** and **Calibrate all** run the test on every fan, one after another. The banner shows which fan is being tested (for example "fan 3 of 9") and has **Cancel all**. Calibrate all identifies any fan without a confirmed RPM sensor first, and skips empty headers after a few seconds. Both stop by themselves if the CPU or GPU gets hot.
   * Every slider has **−** and **+** buttons: one step per click, repeating while held (keyboard: Tab to a button, then Enter or Space).
 * **Sensors**: every sensor from every device (CPU, GPU, motherboard Super I/O, embedded controllers, RAM, NVMe/SATA, NIC, PSU, battery). Each sensor shows its value, min, max and a sparkline. You can rename, hide, pin, alert on, or use it as the tray icon.
@@ -193,16 +197,19 @@ FanPilot.exe --exit
 ### Safety
 * If any CPU or GPU temperature reaches its critical limit (95 °C and 90 °C by default),
   every fan FanPilot controls goes to 100 % until the temperature falls 8 °C below that limit.
-* If a curve's temperature sensor disappears, its fans run at 100 %.
-* A fan that stops while it is being driven is reported as a stall.
+* If a temperature sensor that a curve or Keep Cool needs disappears, the fans that depend on it run at 100 %.
+* A fan that has been seen spinning and stops while it is being driven is reported as a stall.
+* Fan settings are applied again after sleep, hibernation and Fast Startup, and within a few seconds if
+  the BIOS or another program changes a fan that FanPilot controls.
 * When the service stops, crashes and is restarted, or is uninstalled, every fan is handed
   back to the BIOS.
 
 ### Other fan software
 Two programs driving the same fan fight over it. FanPilot detects FanControl, Armoury
 Crate / Fan Xpert, iCUE, NZXT CAM, MSI Center, Argus Monitor and SpeedFan, and shows a
-banner. Monitoring alongside them is fine. Before you switch a fan to Manual or Curve
-in FanPilot, turn off control of that fan in the other program, or close the program.
+banner. It looks at running programs, so a service left behind by an uninstall (such as
+`AsusFanControlService` from Armoury Crate) still counts. Monitoring alongside them is fine.
+Before you turn on Keep Cool or switch a fan to Manual or Curve in FanPilot, turn off control of that fan in the other program, or close the program.
 
 ---
 
@@ -247,8 +254,8 @@ Requests that change anything need the header `X-FanPilot: 1` and must come from
 Requirements: Windows 10/11 x64 and the .NET 10 SDK.
 
 ```
-build.bat                       -> dist\FanPilot (service + tray + web UI) and dist\FanPilot-Setup.exe
-dotnet build FanPilot.slnx      debug build
+powershell -ExecutionPolicy Bypass -File tools\build.ps1      release build -> FanPilot-Setup.exe
+dotnet build FanPilot.slnx                                   debug build
 src\FanPilot.Service\bin\Debug\net10.0-windows\win-x64\FanPilot.Service.exe --port 47816 --data C:\temp\fp
 ```
 To test, run the service in a console as administrator: Ctrl+C stops it and returns the
@@ -256,9 +263,9 @@ fans to BIOS control. Then point the tray app at that instance:
 `FanPilot.exe --url=http://127.0.0.1:47816`.
 
 The installer needs Inno Setup 6 (`winget install JRSoftware.InnoSetup`) and the 64-bit
-`nssm.exe` in `tools\` (build.bat copies it from `C:\Program Files\nssm` when it is there).
-To test the installer itself without touching a real installation, compile a side-by-side copy:
-`ISCC /DVariant=Test installer\FanPilot.iss`. It uses the service FanPilotTest, port 47818 and its own folders.
+`nssm.exe` in `tools\` (the build script copies it from `C:\Program Files\nssm` when it is there).
+To test the installer itself without touching a real installation, compile a side-by-side copy from a
+`dotnet publish` of both projects: `ISCC /DVariant=Test /DSourceDir=<folder> installer\FanPilot.iss`. It uses the service FanPilotTest, port 47818 and its own folders.
 
 | Project | |
 |---|---|

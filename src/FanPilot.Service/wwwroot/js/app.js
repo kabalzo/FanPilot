@@ -1,4 +1,4 @@
-import { S, on, api, connect, loadConfig, loadStatus, host, activeProfile, dur, go } from './core.js';
+import { S, on, api, connect, loadConfig, loadStatus, host, activeProfile, keepCoolOn, dur, go } from './core.js';
 import { h, icon, clear, menu, guard, selectEl } from './ui.js';
 import overview from './pages/overview.js';
 import fans from './pages/fans.js';
@@ -58,12 +58,16 @@ function updateRail() {
 }
 
 // ------------------------------------------------------------------ topbar
-let boostBtn, profileSel, title;
+let boostBtn, coolBtn, profileSel, title;
 function buildTopbar() {
   clear(topbar);
   title = h('h1');
   profileSel = h('span');
-  boostBtn = h('button', { class: 'btn', title: 'Run every fan at 100% for a while', onclick: e => boostMenu(e.currentTarget) }, icon('wind', 16), h('span', null, 'Boost'));
+  coolBtn = h('button', { class: 'btn cool-btn', 'aria-label': 'Keep Cool', title: 'Let FanPilot set every fan it can control: as quiet as possible while parts stay just below moderate', onclick: () => {
+    const on = !keepCoolOn();
+    guard(api.post('/api/control/keep-cool', { enabled: on }), on ? 'Keep Cool on' : 'Keep Cool off');
+  } }, icon('snow', 16), h('span', null, 'Keep Cool'));
+  boostBtn = h('button', { class: 'btn boost-btn', 'aria-label': 'Boost', title: 'Run every fan at 100% for a while', onclick: e => boostMenu(e.currentTarget) }, icon('wind', 16), h('span', null, 'Boost'));
   const winBtns = h('div', { class: 'win-btns' });
   const wb = (ic, tip, cmd) => h('button', { class: 'btn ghost icon', title: tip, onclick: () => layout(cmd) }, icon(ic, 18));
   if (host.available) {
@@ -76,7 +80,7 @@ function buildTopbar() {
   } else {
     winBtns.append(h('button', { class: 'btn ghost icon', title: 'Full screen (F11)', onclick: () => layout('full') }, icon('full', 18)));
   }
-  topbar.append(title, h('div', { class: 'spacer' }), profileSel, boostBtn, winBtns);
+  topbar.append(title, h('div', { class: 'spacer' }), profileSel, coolBtn, boostBtn, winBtns);
 }
 function updateTopbar() {
   title.textContent = current?.title || '';
@@ -88,6 +92,8 @@ function updateTopbar() {
     sel.style.maxWidth = '200px';
     clear(profileSel).append(sel);
   }
+  coolBtn.classList.toggle('on', keepCoolOn());
+  coolBtn.setAttribute('aria-pressed', String(keepCoolOn()));
   const until = S.tick?.boostUntil;
   boostBtn.classList.toggle('on', !!until);
   boostBtn.querySelector('span').textContent = until ? `Boost · ${dur((until - Date.now()) / 1000)}` : 'Boost';
@@ -162,10 +168,10 @@ function updateBanners() {
   const managed = t?.controls?.some(c => !['bios', 'paused'].includes(c.state));
   if (st?.conflicts?.length && managed && !dismissed.has('conflict')) {
     list.push(banner('warn', 'alert', [h('b', null, `${st.conflicts.join(', ')} ${st.conflicts.length > 1 ? 'are' : 'is'} also running. `),
-      'If two apps write to the same fan they fight over it — keep shared fans on BIOS mode here, or close the other app.'], [], 'conflict'));
+      `If two apps write to the same fan they fight over it. ${keepCoolOn() ? 'Leave shared fans out of Keep Cool (⋯ on the fan)' : 'Keep shared fans on BIOS mode here'}, or close the other app.`], [], 'conflict'));
   }
-  if (st && !st.elevated && !dismissed.has('elev')) list.push(banner('warn', 'shield', [h('b', null, 'Limited access. '), 'The service is not running as administrator, so motherboard sensors and fan control are unavailable. Install it with install.bat.'], [], 'elev'));
-  if (st && st.elevated && !st.pawnIO && !dismissed.has('pawn')) list.push(banner('warn', 'info', [h('b', null, 'PawnIO driver not found. '), 'Motherboard (Super I/O) sensors and fan headers need it. Run install.bat or install PawnIO from pawnio.eu.'], [], 'pawn'));
+  if (st && !st.elevated && !dismissed.has('elev')) list.push(banner('warn', 'shield', [h('b', null, 'Limited access. '), 'The service is not running as administrator, so motherboard sensors and fan control are unavailable. Install it with FanPilot-Setup.exe.'], [], 'elev'));
+  if (st && st.elevated && !st.pawnIO && !dismissed.has('pawn')) list.push(banner('warn', 'info', [h('b', null, 'PawnIO driver not found. '), 'Motherboard (Super I/O) sensors and fan headers need it. Run FanPilot-Setup.exe or install PawnIO from pawnio.eu.'], [], 'pawn'));
 
   const key = list.map(b => b.textContent).join('|');
   if (key === lastBannerKey) return;

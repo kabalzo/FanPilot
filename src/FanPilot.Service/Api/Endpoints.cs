@@ -39,7 +39,7 @@ public sealed class SettingsDto
 
 public sealed record SensorPrefDto(string Id, string? Name, bool? Hidden);
 public sealed record ListsDto(List<string>? DashboardSensors, List<string>? TraySensors, string? TrayIconSensor, bool? ClearTrayIcon);
-public sealed record ControlMetaDto(string Id, string? Name, string? PairedFanId, bool? ClearPair);
+public sealed record ControlMetaDto(string Id, string? Name, string? PairedFanId, bool? ClearPair, List<string>? FollowerFanIds, bool? CoolExclude);
 public sealed record NewProfileDto(string? Name, string? CopyFrom);
 public sealed record EnabledDto(bool Enabled);
 public sealed record BoostDto(double Minutes);
@@ -124,8 +124,10 @@ public static class Endpoints
             {
                 var m = c.ControlMeta.TryGetValue(d.Id, out var x) ? x : c.ControlMeta[d.Id] = new ControlMeta();
                 if (d.Name != null) m.Name = string.IsNullOrWhiteSpace(d.Name) ? null : d.Name.Trim();
-                if (d.PairedFanId != null) m.PairedFanId = d.PairedFanId;
-                if (d.ClearPair == true) m.PairedFanId = null;
+                if (d.PairedFanId != null) { m.PairedFanId = d.PairedFanId; m.NoReaction = false; }
+                if (d.ClearPair == true) { m.PairedFanId = null; m.NoReaction = false; }
+                if (d.CoolExclude is bool ex) m.CoolExclude = ex;
+                if (d.FollowerFanIds != null) ControlMeta.SetFollowers(c, d.Id, d.FollowerFanIds.Where(f => f != m.PairedFanId));
             });
             return Results.Ok();
         }));
@@ -180,6 +182,17 @@ public static class Endpoints
         api.MapPost("/control/enabled", (EnabledDto d, ConfigStore store) => Guard(() =>
         {
             store.Mutate(c => c.ControlEnabled = d.Enabled);
+            return Results.Ok();
+        }));
+        api.MapPost("/control/keep-cool", (EnabledDto d, ConfigStore store, Journal ev) => Guard(() =>
+        {
+            if (store.Current.KeepCool == d.Enabled && (!d.Enabled || store.Current.ControlEnabled)) return Results.Ok();
+            store.Mutate(c =>
+            {
+                c.KeepCool = d.Enabled;
+                if (d.Enabled) c.ControlEnabled = true;
+            });
+            ev.Add("info", "control", d.Enabled ? "Keep Cool on: FanPilot sets the fans it can control." : "Keep Cool off: each fan is back on its own setting.");
             return Results.Ok();
         }));
         api.MapPost("/boost", async (BoostDto d, Engine e, Journal ev) =>
@@ -340,6 +353,7 @@ public static class Endpoints
         controls = s.Controls,
         curves = s.Curves,
         safety = s.Safety,
+        keepCool = s.KeepCool,
         alerts = s.Alerts,
         boostUntil = s.BoostUntil?.ToUnixTimeMilliseconds(),
         job = s.Job,
@@ -408,6 +422,7 @@ public static class Endpoints
             profile = new { id = profile.Id, name = profile.Name },
             profiles = cfg.Profiles.Select(p => new { id = p.Id, name = p.Name }),
             controlEnabled = cfg.ControlEnabled,
+            keepCool = cfg.KeepCool,
             unit = cfg.TemperatureUnit,
             theme = cfg.Ui.Theme,
             accent = cfg.Ui.Accent,

@@ -58,7 +58,7 @@ function update() {
   }
   for (const c of ctls) {
     const b = fanBox.querySelector(`[data-id="${CSS.escape(c.id)}"] b`);
-    if (b) b.textContent = `${c.rpm == null ? '—' : Math.round(c.rpm).toLocaleString() + ' RPM'}${c.percent != null && c.state !== 'bios' ? ` · ${Math.round(c.percent)}%` : ''}`;
+    if (b) b.textContent = `${c.rpm == null || c.issue === 'no-rpm' ? '—' : Math.round(c.rpm).toLocaleString() + ' RPM'}${c.percent != null && c.state !== 'bios' ? ` · ${Math.round(c.percent)}%` : ''}`;
   }
 }
 

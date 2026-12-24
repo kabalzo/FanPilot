@@ -52,6 +52,10 @@ public sealed class AppConfig
     // --- Fan control ---
     /// <summary>Master switch. When false every fan is handed back to the BIOS / firmware.</summary>
     public bool ControlEnabled { get; set; } = true;
+    /// <summary>Keep Cool sets every fan it can control, instead of each fan's own mode.</summary>
+    public bool KeepCool { get; set; }
+    /// <summary>What Keep Cool learned about each fan, by "part|fan".</summary>
+    public Dictionary<string, CoolFit> CoolFits { get; set; } = new();
     public string ActiveProfileId { get; set; } = "default";
     public List<FanProfile> Profiles { get; set; } = new();
     public SafetyConfig Safety { get; set; } = new();
@@ -98,6 +102,35 @@ public sealed class ControlMeta
     public double? StopPercent { get; set; }
     public double? StartPercent { get; set; }
     public DateTimeOffset? CalibratedAt { get; set; }
+    /// <summary>The paired sensor once it has been seen spinning. Until then 0 RPM means "no reading", not "stalled".</summary>
+    public string? SeenFanId { get; set; }
+    /// <summary>The last Identify changed this output and no RPM sensor reacted.</summary>
+    public bool NoReaction { get; set; }
+    /// <summary>Fans without an output of their own that follow this one (e.g. CPU_OPT follows CPU_FAN).</summary>
+    public List<string>? FollowerFanIds { get; set; }
+    /// <summary>Keep Cool leaves this fan on its own mode.</summary>
+    public bool CoolExclude { get; set; }
+    /// <summary>Keep Cool saw this fan stop and restart below this speed, so it doesn't go lower. Calibrating clears it.</summary>
+    public double? SteadyMin { get; set; }
+
+    /// <summary>Links fans to an output. A fan follows one output only, so it is taken off any other.</summary>
+    public static void SetFollowers(AppConfig c, string controlId, IEnumerable<string> fanIds)
+    {
+        var ids = fanIds.Distinct().ToList();
+        foreach (var other in c.ControlMeta.Values) other.FollowerFanIds?.RemoveAll(ids.Contains);
+        var m = c.ControlMeta.TryGetValue(controlId, out var x) ? x : c.ControlMeta[controlId] = new ControlMeta();
+        m.FollowerFanIds = ids.Count > 0 ? ids : null;
+    }
+}
+
+public sealed class CoolFit
+{
+    /// <summary>Share of a part's temperature rise (over the room) that depends on this fan.</summary>
+    public double F { get; set; }
+    /// <summary>Uncertainty of <see cref="F"/>.</summary>
+    public double Sd { get; set; }
+    /// <summary>Tests done.</summary>
+    public int N { get; set; }
 }
 
 public sealed class CalibrationPoint

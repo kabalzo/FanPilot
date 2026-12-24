@@ -1,5 +1,5 @@
 ; ============================================================================
-;  FanPilot installer (Inno Setup 6.4 or later). build.bat publishes the app and compiles this.
+;  FanPilot installer (Inno Setup 6.4 or later). tools\build.ps1 publishes the app and compiles this.
 ;
 ;  One setup program installs, upgrades (when it is newer than what is installed), repairs or
 ;  uninstalls FanPilot, with the wizard or from the command line:
@@ -22,7 +22,7 @@
 #endif
 #define ServiceExe SourceDir + "\FanPilot.Service.exe"
 #if !FileExists(ServiceExe)
-  #error dist\FanPilot\FanPilot.Service.exe is missing: run build.bat first.
+  #error dist\FanPilot\FanPilot.Service.exe is missing: run tools\build.ps1, which publishes the app first.
 #endif
 #define NssmExe AddBackslash(SourcePath) + "..\tools\nssm.exe"
 #if !FileExists(NssmExe)
@@ -75,7 +75,7 @@ PrivilegesRequired=admin
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0.17763
-OutputDir={#SourcePath}..\dist
+OutputDir={#SourcePath}..
 OutputBaseFilename={#AppTitle}-Setup
 SetupIconFile={#SourcePath}..\assets\fanpilot.ico
 UninstallDisplayIcon={app}\FanPilot.exe
@@ -101,12 +101,12 @@ Name: pawnio; Description: "Install the PawnIO driver (needed for motherboard se
 [InstallDelete]
 ; Web UI: replace it as a whole so no file from an older version lingers.
 Type: filesandordirs; Name: "{app}\wwwroot"
-; Left over from installs made with install.bat.
+; Left over from installs made with install.bat (1.2.0 and earlier).
 Type: files; Name: "{app}\install.bat"
 Type: files; Name: "{app}\uninstall.bat"
 
 [Files]
-Source: "{#SourceDir}\*"; DestDir: "{app}"; Excludes: "install.bat,uninstall.bat,nssm.exe,*.pdb"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#SourceDir}\*"; DestDir: "{app}"; Excludes: "nssm.exe,*.pdb"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#NssmExe}"; DestDir: "{app}"; Flags: ignoreversion
 
 #if Variant == ""

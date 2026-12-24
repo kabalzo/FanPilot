@@ -8,7 +8,7 @@ public sealed class ControlStatus
     public required string HardwareName { get; init; }
     /// <summary>Configured mode in the active profile: default | manual | curve.</summary>
     public required string Mode { get; init; }
-    /// <summary>What is actually happening: bios | paused | manual | curve | safety | boost | calibrating | sensor-lost.</summary>
+    /// <summary>What is actually happening: bios | paused | manual | curve | cool | safety | boost | calibrating | sensor-lost.</summary>
     public required string State { get; init; }
     public double? Percent { get; init; }
     public double? Target { get; init; }
@@ -19,6 +19,10 @@ public sealed class ControlStatus
     public double HwMin { get; init; }
     public double HwMax { get; init; }
     public bool Stalled { get; init; }
+    /// <summary>no-rpm: driven, but no speed was ever read here. no-reaction: spins, but Identify could not change its speed.</summary>
+    public string? Issue { get; init; }
+    /// <summary>Fans without an output of their own that follow this one.</summary>
+    public List<string> FollowerFanIds { get; init; } = [];
 }
 
 public sealed class CurveLive
@@ -26,6 +30,30 @@ public sealed class CurveLive
     public double? Temp { get; init; }
     public double? Output { get; init; }
     public bool SensorLost { get; init; }
+}
+
+public sealed class KeepCoolStatus
+{
+    /// <summary>Number of fans Keep Cool is driving.</summary>
+    public int Fans { get; init; }
+    public List<CoolPartStatus> Parts { get; init; } = [];
+    /// <summary>Fan being tested to learn how much it matters, if any.</summary>
+    public string? Testing { get; init; }
+    /// <summary>A cool graphics card is running its own fans for now, so it can stop them.</summary>
+    public bool Resting { get; init; }
+}
+
+public sealed class CoolPartStatus
+{
+    public required string Name { get; init; }
+    public required string SensorId { get; init; }
+    /// <summary>Smoothed, °C.</summary>
+    public double Temp { get; init; }
+    /// <summary>Target zone: the top third of the cool range.</summary>
+    public double From { get; init; }
+    public double To { get; init; }
+    /// <summary>When above the zone: what running every fan at full speed would reach.</summary>
+    public double? AtFullSpeed { get; init; }
 }
 
 public sealed class SafetyStatus

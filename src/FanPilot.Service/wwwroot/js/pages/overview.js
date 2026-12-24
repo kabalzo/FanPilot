@@ -1,5 +1,5 @@
 import { S, api, value, maxOf, minOf, parts, fmt, sensorLabel, hwShort, severity, liveSeries, seedHistory, axisFormatter, ago, go, controlName, fmtTime, clamp } from '../core.js';
-import { h, icon, clear, procCell, stateBadge, seg, paintTemp, hotBadge } from '../ui.js';
+import { h, icon, clear, procCell, fanState, fanBadge, wire, seg, paintTemp, hotBadge } from '../ui.js';
 import { TimeChart, sparkline, seriesColor, cssVar } from '../charts.js';
 
 const WINDOW = 600; // seconds shown in the live views
@@ -247,7 +247,8 @@ function fanRows() {
   const paired = new Set();
   for (const c of t.controls) {
     if (c.pairedFanId) paired.add(c.pairedFanId);
-    rows.push({ key: 'c:' + c.id, name: controlName(c), rpm: c.rpm, pct: c.percent, state: c.state, stalled: c.stalled, ctl: c });
+    for (const id of c.followerFanIds) paired.add(id); // drawn next to the fan they follow
+    rows.push({ key: ['c:' + c.id, ...c.followerFanIds].join('>'), name: controlName(c), rpm: c.issue === 'no-rpm' ? null : c.rpm, pct: c.percent, state: fanState(c), ctl: c });
   }
   for (const s of fanSensors()) if (!paired.has(s.id)) rows.push({ key: 's:' + s.id, name: sensorLabel(s.id), rpm: value(s.id), pct: null, state: null, sensor: s });
   // Spinning fans first; the order is sticky so rows do not jump around as speeds change.
@@ -267,10 +268,14 @@ function renderFans() {
       const meter = h('i');
       const pct = h('span', { class: 'num', style: { minWidth: '34px', textAlign: 'right' } });
       const badge = h('span');
-      const row = h('div', { class: 'fan-row', title: 'Open in Fans' , onclick: () => go('fans'), style: { cursor: 'pointer' } },
-        glyph, h('div', { class: 'name ellipsis' }, r.name), rpm,
+      const name = h('div', { class: 'name ellipsis' }, r.name);
+      const follows = (r.ctl?.followerFanIds || []).map(id => ({ id, rpm: h('div', { class: 'rpm' }) }));
+      const row = h('div', { class: `fan-row${follows.length ? ' linked' : ''}`, title: 'Open in Fans' , onclick: () => go('fans'), style: { cursor: 'pointer' } },
+        glyph,
+        follows.length ? [h('div', { style: { minWidth: 0 } }, name, rpm), h('div', { class: 'follows' }, follows.map(f => h('div', { class: 'follow', title: `${sensorLabel(f.id)} follows ${r.name}` }, wire(),
+          h('div', { class: 'readonly' }, h('div', { class: 'name ellipsis' }, sensorLabel(f.id)), f.rpm))))] : [name, rpm],
         h('div', { class: 'meta' }, badge, h('div', { class: 'meter thin' }, meter), pct));
-      r.el = { row, glyph, rpm, meter, pct, badge };
+      r.el = { row, glyph, rpm, meter, pct, badge, follows };
       fanList.append(row);
       fanEls.set(r.key, r.el);
     }
@@ -280,19 +285,21 @@ function renderFans() {
     const e = fanEls.get(r.key);
     if (!e) continue;
     const rpm = r.rpm;
-    e.rpm.textContent = rpm == null ? '—' : `${Math.round(rpm).toLocaleString()} RPM`;
+    const rpmText = v => (v == null ? '—' : `${Math.round(v).toLocaleString()} RPM`);
+    e.rpm.textContent = rpmText(rpm);
+    for (const f of e.follows) f.rpm.textContent = rpmText(value(f.id));
     const pct = r.pct ?? (r.sensor && maxOf(r.sensor.id) ? (rpm / maxOf(r.sensor.id)) * 100 : null);
     e.meter.style.width = clamp(pct || 0, 0, 100) + '%';
     e.pct.textContent = r.pct != null ? Math.round(r.pct) + '%' : '';
-    const spinning = (rpm || 0) > 50 || (rpm == null && (r.pct || 0) > 0);
+    const spinning = (rpm || 0) > 50 || (rpm == null && (r.pct || 0) > 0 && r.ctl?.issue !== 'no-rpm');
     e.row.classList.toggle('on', spinning);
     e.row.classList.toggle('idle', !spinning);
     e.glyph.style.setProperty('--spin', (rpm ? clamp(900 / rpm, 0.18, 2.5) : 1.2) + 's');
     e.glyph.style.setProperty('--play', spinning ? 'running' : 'paused');
-    const st = r.stalled ? 'stalled' : r.state;
+    const st = r.state || 'sensor';
     if (e.badge.dataset.s !== st) {
-      e.badge.dataset.s = st || '';
-      clear(e.badge).append(r.stalled ? h('span', { class: 'badge crit' }, icon('alert', 12), 'Stalled') : r.state ? stateBadge(r.state) : h('span', { class: 'badge' }, 'Sensor'));
+      e.badge.dataset.s = st;
+      clear(e.badge).append(r.state ? fanBadge(st) : h('span', { class: 'badge', title: 'FanPilot can read this fan but not control it' }, 'Read only'));
     }
   }
 }

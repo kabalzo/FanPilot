@@ -288,6 +288,7 @@ internal sealed class TrayContext : ApplicationContext
             };
             if (boosting) { boostItems.Add(new ToolStripSeparator()); boostItems.Add(Item("Stop boost", () => Do(() => Client.PostAsync("api/boost", new { minutes = 0 })))); }
             m.Items.Add(Sub(boosting ? "Boost (running)" : "Boost — all fans 100%", [.. boostItems]));
+            m.Items.Add(Item("Keep Cool", () => Do(() => Client.PostAsync("api/control/keep-cool", new { enabled = !c.KeepCool })), c.KeepCool && c.ControlEnabled));
             m.Items.Add(Item("Pause fan control", () => Do(() => Client.PostAsync("api/control/enabled", new { enabled = !c.ControlEnabled })), !c.ControlEnabled));
             m.Items.Add(new ToolStripSeparator());
             m.Items.Add(Item("Restart service", () => Do(() => Client.PostAsync("api/service/restart"))));
