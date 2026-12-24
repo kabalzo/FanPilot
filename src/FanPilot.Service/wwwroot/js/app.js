@@ -84,16 +84,28 @@ function buildTopbar() {
   }
   topbar.append(title, updateEl, profileSel, coolBtn, boostBtn, winBtns);
 }
-function updateTopbar() {
-  title.textContent = current?.title || '';
+/** Runs every second, so the dropdown is only touched when something changed: replacing it would close its open list. */
+let profileKey = '', profileActive = null;
+function updateProfileSel() {
   const c = S.config;
-  if (c) {
-    const sel = selectEl(c.profiles.map(p => ({ value: p.id, label: p.name })), c.activeProfileId,
-      id => guard(api.post(`/api/profiles/${id}/activate`), 'Profile switched'));
+  if (!c) return;
+  const options = c.profiles.map(p => ({ value: p.id, label: p.name }));
+  const key = JSON.stringify(options);
+  if (key !== profileKey) {
+    profileKey = key;
+    const sel = selectEl(options, c.activeProfileId, id => guard(api.post(`/api/profiles/${id}/activate`), 'Profile switched')
+      .catch(() => { sel.value = S.config.activeProfileId; }));
     sel.title = 'Active fan profile';
     sel.style.maxWidth = '200px';
     clear(profileSel).append(sel);
+  } else if (c.activeProfileId !== profileActive) {
+    profileSel.firstChild.value = c.activeProfileId;
   }
+  profileActive = c.activeProfileId;
+}
+function updateTopbar() {
+  title.textContent = current?.title || '';
+  updateProfileSel();
   coolBtn.classList.toggle('on', keepCoolOn());
   coolBtn.setAttribute('aria-pressed', String(keepCoolOn()));
   const until = S.tick?.boostUntil;
