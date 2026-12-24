@@ -80,6 +80,7 @@ internal sealed class TrayContext : ApplicationContext
             if (!_updateCheckSent) { _updateCheckSent = true; _ = RequestUpdateCheckAsync(); }
             if (s?.Common is { } c) { _lastTheme = c.Theme ?? _lastTheme; _lastAccent = c.Accent; }
             UpdateIcon();
+            if (s?.Common?.InstallUpdate == true) await ClaimUpdateAsync();
             if (_flyout.Visible) _flyout.SetData(_summary, Pal(), null);
             await PollEventsAsync();
         }
@@ -107,6 +108,26 @@ internal sealed class TrayContext : ApplicationContext
     private async Task RequestUpdateCheckAsync()
     {
         try { await Client.PostAsync("api/updates/check"); } catch { /* an older service, or it just stopped */ }
+    }
+
+    /// <summary>Install was clicked in a normal browser. Only one signed-in user's tray app gets to do it.</summary>
+    private async Task ClaimUpdateAsync()
+    {
+        try { await Client.PostAsync("api/updates/claim"); } catch { return; }
+        await InstallUpdateAsync();
+    }
+
+    /// <summary>Starts the downloaded setup program; it closes this app and opens the new version when it is done.</summary>
+    public async Task InstallUpdateAsync()
+    {
+        string? error;
+        try
+        {
+            var u = await Client.UpdateAsync();
+            error = UpdateLauncher.Start(AppContext.BaseDirectory, u?.Phase == "ready" ? u.Version : null);
+        }
+        catch (Exception ex) { error = ex.Message; }
+        if (error != null) Notify("FanPilot update", error, 1);
     }
 
     private void UpdateIcon()

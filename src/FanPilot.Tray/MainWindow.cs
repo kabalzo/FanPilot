@@ -209,6 +209,9 @@ internal sealed class MainWindow : Form
                 case "startService":
                     _app.StartService();
                     break;
+                case "installUpdate":
+                    _ = _app.InstallUpdateAsync();
+                    break;
                 case "retry":
                     Navigate();
                     break;

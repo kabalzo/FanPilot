@@ -4,6 +4,9 @@ using FanPilot.Service.Config;
 
 namespace FanPilot.Service;
 
+/// <summary>A release on GitHub. Url, Size and Sha256 describe its setup program, if it has one.</summary>
+public sealed record Release(Version Version, string? Url, long Size, string? Sha256);
+
 /// <summary>
 /// Asks GitHub for the newest FanPilot release: once when the service starts and once each time the tray app
 /// launches (with Fast Startup the service hibernates instead of starting again), only when the setting is on.
@@ -22,14 +25,15 @@ public sealed class UpdateChecker(ConfigStore config, IHostApplicationLifetime l
     private readonly object _gate = new();
     private Task _run = Task.CompletedTask;
     private long? _checkedTick;
-    private volatile Version? _latest;
+    private volatile Release? _latest;
 
     public static Version Current { get; } = Trim(typeof(UpdateChecker).Assembly.GetName().Version ?? new Version(0, 0, 0));
 
-    /// <summary>GitHub has answered since the service started.</summary>
-    public bool Checked => _latest != null;
+    /// <summary>The newest release, or null until GitHub has answered since the service started.</summary>
+    public Release? Latest => _latest;
     /// <summary>The newer version, or null when this one is up to date (or not checked yet).</summary>
-    public string? Available => _latest is { } v && v > Current ? v.ToString(3) : null;
+    public string? Available => _latest is { } r && r.Version > Current ? r.Version.ToString(3) : null;
+    public static string SetupName(Version v) => $"FanPilot-{v.ToString(3)}-Setup.exe";
 
     public Task StartAsync(CancellationToken ct) { _ = CheckAsync(); return Task.CompletedTask; }
     public Task StopAsync(CancellationToken ct) => Task.CompletedTask;
@@ -56,26 +60,34 @@ public sealed class UpdateChecker(ConfigStore config, IHostApplicationLifetime l
         catch (Exception ex)
         {
             log.LogInformation("Update check failed: {Error}", ex.Message);
-            return ex switch
-            {
-                HttpRequestException { StatusCode: HttpStatusCode.Forbidden or HttpStatusCode.TooManyRequests } =>
-                    "GitHub is limiting requests from your network. Try again in an hour.",
-                HttpRequestException { StatusCode: { } code } => $"GitHub answered with an error ({(int)code}). Try again later.",
-                HttpRequestException or OperationCanceledException => "Couldn't reach GitHub. Check your internet connection.",
-                _ => "GitHub sent an unexpected answer. Try again later.",
-            };
+            return Explain(ex);
         }
     }
 
-    private async Task UpdateAsync(CancellationToken ct)
+    /// <summary>A failed check or download, in words for the user.</summary>
+    internal static string Explain(Exception ex) => ex switch
+    {
+        UpdateException => ex.Message,
+        HttpRequestException { StatusCode: HttpStatusCode.Forbidden or HttpStatusCode.TooManyRequests } =>
+            "GitHub is limiting requests from your network. Try again in an hour.",
+        HttpRequestException { StatusCode: { } code } => $"GitHub answered with an error ({(int)code}). Try again later.",
+        HttpRequestException or OperationCanceledException => "Couldn't reach GitHub. Check your internet connection.",
+        IOException or UnauthorizedAccessException => "The update couldn't be saved: " + ex.Message,
+        _ => "GitHub sent an unexpected answer. Try again later.",
+    };
+
+    internal async Task<Release> UpdateAsync(CancellationToken ct)
     {
         var latest = await FetchAsync(ct);
         lock (_gate)
         {
+            // GitHub's cached answers can be a minute or two behind: don't go back to an older release.
+            if (_latest is { } known && known.Version > latest.Version) latest = known;
             _latest = latest;
             _checkedTick = Environment.TickCount64;
         }
-        log.LogInformation("Update check: latest release is {Latest}, this is {Current}", latest, Current);
+        log.LogInformation("Update check: latest release is {Latest}, this is {Current}", latest.Version, Current);
+        return latest;
     }
 
     private async Task RunAsync()
@@ -97,14 +109,22 @@ public sealed class UpdateChecker(ConfigStore config, IHostApplicationLifetime l
         log.LogInformation("Update check failed; trying again at the next launch: {Error}", error);
     }
 
-    private static async Task<Version> FetchAsync(CancellationToken ct)
+    private static async Task<Release> FetchAsync(CancellationToken ct)
     {
         // Used once per launch, so nothing is kept open.
         using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(15), MaxResponseContentBufferSize = 4 << 20 };
         http.DefaultRequestHeaders.Add("User-Agent", "FanPilot"); // GitHub refuses requests without one
         http.DefaultRequestHeaders.Add("Accept", "application/vnd.github+json");
         using var doc = JsonDocument.Parse(await http.GetByteArrayAsync(ApiUrl, ct));
-        return ParseTag(doc.RootElement.GetProperty("tag_name").GetString());
+        var version = ParseTag(doc.RootElement.GetProperty("tag_name").GetString());
+        foreach (var a in doc.RootElement.GetProperty("assets").EnumerateArray())
+        {
+            if (!string.Equals(a.GetProperty("name").GetString(), SetupName(version), StringComparison.OrdinalIgnoreCase)) continue;
+            var digest = a.TryGetProperty("digest", out var d) ? d.GetString() : null;
+            return new Release(version, a.GetProperty("browser_download_url").GetString(), a.GetProperty("size").GetInt64(),
+                digest?.StartsWith("sha256:", StringComparison.Ordinal) == true ? digest[7..] : null);
+        }
+        return new Release(version, null, 0, null);
     }
 
     internal static Version ParseTag(string? tag) =>

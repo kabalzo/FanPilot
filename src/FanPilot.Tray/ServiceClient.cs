@@ -5,7 +5,8 @@ using System.Text.Json;
 namespace FanPilot.Tray;
 
 internal sealed record ProfileRef(string Id, string Name);
-internal sealed record CommonInfo(ProfileRef? Profile, List<ProfileRef>? Profiles, bool ControlEnabled, bool KeepCool, string? Unit, string? Theme, string? Accent);
+internal sealed record CommonInfo(ProfileRef? Profile, List<ProfileRef>? Profiles, bool ControlEnabled, bool KeepCool, string? Unit, string? Theme, string? Accent, bool InstallUpdate = false);
+internal sealed record UpdateState(string? Phase, string? Version);
 internal sealed record SafetyInfo(bool Active, string? Reason);
 internal sealed record IconInfo(string Id, string Label, string Text, string Type, float? C, float Value, int Sev);
 internal sealed record ItemInfo(string Id, string Label, string Text, string Type, float? C, double? Pct, string? Sub, int Sev);
@@ -79,6 +80,9 @@ internal sealed class ServiceClient : IDisposable
 
     public async Task<List<EventRow>> EventsAsync(long sinceId, int limit, CancellationToken ct = default) =>
         await _http.GetFromJsonAsync<List<EventRow>>(new Uri(BaseUri, $"api/events?since={sinceId}&limit={limit}"), Json, ct) ?? [];
+
+    public async Task<UpdateState?> UpdateAsync() =>
+        await _http.GetFromJsonAsync<UpdateState>(new Uri(BaseUri, "api/updates"), Json);
 
     public async Task PostAsync(string path, object? body = null)
     {

@@ -1,8 +1,9 @@
-import { S, api, sensorLabel, fmt, effectiveBand, toU, fromU, tUnit, deltaToU, deltaFromU, bytes, dur, loadStatus, host } from '../core.js';
+import { S, on, api, sensorLabel, fmt, effectiveBand, toU, fromU, tUnit, deltaToU, deltaFromU, bytes, dur, loadStatus, host } from '../core.js';
 import { h, icon, clear, seg, toggle, selectEl, numInput, field, sensorPicker, toast, guard, confirmDialog } from '../ui.js';
+import { updateInfo, runUpdate } from '../update.js';
 
 const ACCENTS = ['#3b82f6', '#06b6d4', '#14b8a6', '#22c55e', '#f59e0b', '#f97316', '#ef4444', '#ec4899', '#8b5cf6'];
-let root, dbEl, diagEl, restartEl, timer;
+let root, dbEl, diagEl, restartEl, updateBtn, fanAppsRow, timer;
 
 async function put(patch, msg) {
   const r = await guard(api.put('/api/config/settings', patch), msg);
@@ -96,7 +97,8 @@ function safety() {
       temp('cpuCritical', 'CPU limit'),
       temp('gpuCritical', 'GPU limit'),
       field('Release after cooling', numInput({ value: Math.round(deltaToU(s.releaseDelta)), suffix: '°', min: 2, max: 30, onChange: v => upd({ releaseDelta: deltaFromU(v) }) }), 'Degrees below the limit')),
-    setRow('Full speed if a sensor disappears', 'A fan whose curve loses its temperature sensor goes to 100%', toggle(s.fullSpeedOnSensorLoss, v => upd({ fullSpeedOnSensorLoss: v }))));
+    setRow('Full speed if a sensor disappears', 'A fan whose curve loses its temperature sensor goes to 100%', toggle(s.fullSpeedOnSensorLoss, v => upd({ fullSpeedOnSensorLoss: v }))),
+    fanAppsRow = setRow('Warn about other fan software', 'Shows a banner when another program, such as iCUE, could be controlling the same fans', toggle(S.config.warnOtherFanApps, v => put({ warnOtherFanApps: v }, 'Saved'))));
 }
 
 function sampling() {
@@ -182,12 +184,25 @@ function diagnostics() {
       renderDiag();
     } catch { /* guard showed it */ } finally { btn.disabled = false; }
   };
+  updateBtn = h('button', { class: 'btn primary', onclick: runUpdate });
+  syncUpdateBtn();
   return section('About & diagnostics', null,
-    setRow('Check for updates', 'Asks GitHub for a newer release once each time FanPilot starts', h('div', { class: 'row' },
+    setRow('Check for updates', 'Asks GitHub for a newer release once each time FanPilot starts', h('div', { class: 'row wrap', style: { justifyContent: 'flex-end' } },
+      updateBtn,
       h('button', { class: 'btn', onclick: checkNow }, icon('refresh', 15), 'Check now'),
       toggle(S.config.checkForUpdates, setCheck))),
     diagEl);
 }
+function syncUpdateBtn() {
+  const u = updateInfo();
+  if (!updateBtn) return;
+  updateBtn.hidden = !u;
+  if (!u) return;
+  updateBtn.disabled = u.phase === 'downloading';
+  updateBtn.textContent = u.phase === 'downloading' ? `Downloading ${u.percent}%` : u.phase === 'ready' ? `Install ${u.available}` : `Update to ${u.available}`;
+}
+on('status', syncUpdateBtn);
+on('update', syncUpdateBtn);
 async function renderDiag() {
   const st = await loadStatus();
   if (!st || !diagEl) return;
@@ -195,8 +210,8 @@ async function renderDiag() {
   try { devices = await api.get('/api/status/devices'); } catch { /* ignore */ }
   const yes = (ok, good, bad) => h('span', { class: 'row', style: { gap: '6px' } }, icon(ok ? 'ok' : 'alert', 14), ok ? good : bad);
   clear(diagEl).append(
-    h('div', { class: 'grid-2e' },
-      h('dl', { class: 'kv' },
+    h('div', { class: 'grid-2e', style: { marginTop: '14px' } },
+      h('dl', { class: 'kv', style: { margin: 0 } },
         h('dt', null, 'Version'), h('dd', null, 'FanPilot ' + st.version,
           st.update?.available ? [' · ', h('a', { href: st.update.url, target: '_blank', rel: 'noopener' }, `${st.update.available} is available`)]
             : st.update ? h('span', { class: 'faint' }, ' · up to date') : null),
@@ -211,7 +226,7 @@ async function renderDiag() {
         h('dt', null, 'System'), h('dd', null, `${st.machine} · ${st.os} · ${st.cores} threads`),
         h('dt', null, 'Runtime'), h('dd', null, st.runtime)),
       h('div', null,
-        h('div', { class: 'label-sm', style: { marginBottom: '6px' } }, 'Slowest devices to read'),
+        h('div', { class: 'faint', style: { fontSize: '13px', padding: '0 8px' } }, 'Slowest devices to read'),
         h('table', { class: 'table' }, h('tbody', null, devices.slice(0, 8).map(d => h('tr', null, h('td', null, d.name, h('div', { class: 'sub' }, d.type)), h('td', { class: 'r num' }, d.ms.toFixed(1) + ' ms'))))))),
     h('div', { class: 'row wrap', style: { marginTop: '14px' } },
       h('button', { class: 'btn', onclick: async () => {
@@ -235,7 +250,12 @@ function build() {
 
 export default {
   title: 'Settings',
-  mount(el) { root = el; build(); timer = setInterval(() => { if (document.visibilityState === 'visible') loadDb(); }, 60000); },
+  mount(el, params) {
+    root = el;
+    build();
+    if (params?.get('show') === 'fan-apps') fanAppsRow.scrollIntoView({ block: 'center' });
+    timer = setInterval(() => { if (document.visibilityState === 'visible') loadDb(); }, 60000);
+  },
   unmount() { clearInterval(timer); root = null; diagEl = null; },
   config() {
     // Rebuild unless the user is typing in a number field.

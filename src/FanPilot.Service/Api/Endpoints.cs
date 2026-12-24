@@ -20,6 +20,7 @@ public sealed class SettingsDto
     public int? Port { get; set; }
     public bool? LanAccess { get; set; }
     public bool? CheckForUpdates { get; set; }
+    public bool? WarnOtherFanApps { get; set; }
     public int? PollIntervalMs { get; set; }
     public int? LogIntervalSec { get; set; }
     public int? ProcessIntervalSec { get; set; }
@@ -73,6 +74,7 @@ public static class Endpoints
                 if (d.Port is int port) c.Port = port;
                 if (d.LanAccess is bool lan) c.LanAccess = lan;
                 if (d.CheckForUpdates is bool cu) c.CheckForUpdates = cu;
+                if (d.WarnOtherFanApps is bool wo) c.WarnOtherFanApps = wo;
                 if (d.PollIntervalMs is int pi) c.PollIntervalMs = pi;
                 if (d.LogIntervalSec is int li) c.LogIntervalSec = li;
                 if (d.ProcessIntervalSec is int pri) c.ProcessIntervalSec = pri;
@@ -240,6 +242,11 @@ public static class Endpoints
             await u.CheckNowAsync() is { } error
                 ? Results.Json(new { error }, Json.Compact, statusCode: 502)
                 : Results.Json(new { available = u.Available }, Json.Compact));
+        api.MapGet("/updates", (UpdateDownloader d) => Results.Json(d.State(), Json.Compact));
+        api.MapPost("/updates/download", (UpdateDownloader d) => { d.Start(); return Results.Json(d.State(), Json.Compact); });
+        api.MapPost("/updates/install", async (UpdateDownloader d) =>
+            await d.RequestInstallAsync() is { } error ? Results.Json(new { error }, Json.Compact, statusCode: 409) : Results.Ok());
+        api.MapPost("/updates/claim", (UpdateDownloader d) => d.ClaimInstall() ? Results.Ok() : Results.Conflict());
 
         // ---- history
         api.MapGet("/history", (string ids, long? from, long? to, int? points, HistoryStore db, ConfigStore c) =>
@@ -425,7 +432,7 @@ public static class Endpoints
 
     // ------------------------------------------------------------------ tray summary
 
-    private static IResult Summary(Engine engine, ConfigStore store, ProcessSampler ps)
+    private static IResult Summary(Engine engine, ConfigStore store, ProcessSampler ps, UpdateDownloader updates)
     {
         var s = engine.Live;
         var cfg = store.Current;
@@ -439,6 +446,7 @@ public static class Endpoints
             unit = cfg.TemperatureUnit,
             theme = cfg.Ui.Theme,
             accent = cfg.Ui.Accent,
+            installUpdate = updates.InstallRequested,
         };
         if (!s.Ready)
             return Results.Json(new { ready = false, status = s.Status, common }, Json.Compact);
@@ -549,7 +557,7 @@ public static class Endpoints
 
     // ------------------------------------------------------------------ status
 
-    private static IResult Status(Engine e, ConfigStore c, ProcessSampler ps, AppPaths paths, ServiceInfo info, UpdateChecker updates)
+    private static IResult Status(Engine e, ConfigStore c, ProcessSampler ps, AppPaths paths, ServiceInfo info, UpdateDownloader updates)
     {
         var s = e.Live;
         using var proc = Process.GetCurrentProcess();
@@ -557,8 +565,7 @@ public static class Endpoints
         return Results.Json(new
         {
             version = UpdateChecker.Current.ToString(3),
-            update = !updates.Checked ? null
-                : new { available = updates.Available, url = UpdateChecker.ReleasesUrl },
+            update = updates.State(),
             startedAt = e.StartedAt.ToUnixTimeMilliseconds(),
             ready = s.Ready,
             status = s.Status,

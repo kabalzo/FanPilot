@@ -59,9 +59,14 @@ FanPilot also appears in **Settings → Apps → Installed apps**, where you can
 Uninstalling asks whether to delete settings and history, and keeps them by default.
 
 ### Updates
-Each time FanPilot starts it asks GitHub once whether there is a newer release. If there is, a banner
-in the top bar links to the download; dismiss it and it stays away until the release after that. The request
-contains nothing about you or your PC, and nothing is downloaded or installed by itself. Turn it off in
+You only need to download FanPilot once: later versions install from inside the app. Each time FanPilot starts it
+asks GitHub once whether there is a newer release. If there is, a banner in the top bar offers it:
+* **Update** downloads the new setup program to `C:\Program Files\FanPilot\updates`, checks it against the SHA-256
+  that GitHub lists for it, and starts it. Windows asks for permission, and setup does the rest.
+* Dismiss the banner and it stays away until the release after that.
+
+Nothing is downloaded or installed until you click, and the request contains nothing about you or your PC. Setup has a
+link to the releases on GitHub if you want to read or download them yourself. Turn the check off in
 **Settings → About & diagnostics → Check for updates**; **Check now** there still works. The installed version is shown next to the FanPilot name.
 
 ### From the command line
@@ -194,7 +199,7 @@ FanPilot.exe --exit
   * Look: theme (dark, light or system), accent colour, °C/°F.
   * Temperature colour ranges for each kind of component.
   * Tray icon and panel sensors.
-  * Safety limits.
+  * Safety limits, and the warning about other fan software.
   * LAN access (read-only) and port.
   * Sampling and retention, database size and clean-up.
   * Hardware groups to monitor.
@@ -217,6 +222,7 @@ Crate / Fan Xpert, iCUE, NZXT CAM, MSI Center, Argus Monitor and SpeedFan, and s
 banner. It looks at running programs, so a service left behind by an uninstall (such as
 `AsusFanControlService` from Armoury Crate) still counts. Monitoring alongside them is fine.
 Before you turn on Keep Cool or switch a fan to Manual or Curve in FanPilot, turn off control of that fan in the other program, or close the program.
+To hide the banner for good, turn off **Settings → Safety → Warn about other fan software**.
 
 ---
 

@@ -1,5 +1,6 @@
 import { S, on, api, connect, loadConfig, loadStatus, host, activeProfile, keepCoolOn, dur, go } from './core.js';
 import { h, icon, clear, menu, guard, selectEl } from './ui.js';
+import { updateInfo, runUpdate } from './update.js';
 import overview from './pages/overview.js';
 import fans from './pages/fans.js';
 import sensors from './pages/sensors.js';
@@ -114,18 +115,27 @@ function updateTopbar() {
 }
 /** Newer release on GitHub. Dismissing hides it until the release after that one. */
 const UPDATE_KEY = 'fp.updateDismissed';
-const onThisPc = ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);
 function updateUpdate() {
-  const u = S.config?.checkForUpdates ? S.status?.update : null;
-  const v = onThisPc && u?.available && localStorage.getItem(UPDATE_KEY) !== u.available ? u.available : '';
-  if (updateEl.dataset.v === v) return;
-  updateEl.dataset.v = v;
+  const u = updateInfo();
+  const loading = u?.phase === 'downloading', isReady = u?.phase === 'ready';
+  const show = u && (loading || isReady || (S.config?.checkForUpdates && localStorage.getItem(UPDATE_KEY) !== u.available));
+  const v = u?.available;
+  const key = show ? `${v}|${u.phase}|${u.percent}` : '';
+  if ((updateEl.dataset.v || '') === key) return;
+  updateEl.dataset.v = key;
   clear(updateEl);
-  if (!v) return;
+  if (!show) return;
+  if (loading) {
+    updateEl.append(h('div', { class: 'update-bar' }, icon('download', 16),
+      h('span', { class: 'txt' }, 'Downloading ', h('b', null, `FanPilot ${v}`)),
+      h('progress', { max: 100, value: u.percent, 'aria-label': 'Download progress' }),
+      h('span', { class: 'num pct', 'aria-hidden': 'true' }, `${u.percent}%`)));
+    return;
+  }
   updateEl.append(h('div', { class: 'update-bar' }, icon('download', 16),
-    h('span', { class: 'txt', title: `FanPilot ${v} is available. You have ${S.status.version}.` }, h('b', null, `FanPilot ${v}`), ' is available'),
-    h('a', { class: 'btn primary sm', href: u.url, target: '_blank', rel: 'noopener', title: 'Open the download page on GitHub' }, 'Download'),
-    h('button', { class: 'btn ghost sm icon', title: 'Dismiss', 'aria-label': 'Dismiss', onclick: () => { localStorage.setItem(UPDATE_KEY, v); updateUpdate(); } }, icon('x', 14))));
+    h('span', { class: 'txt', title: `FanPilot ${v} is available. You have ${S.status.version}.` }, h('b', null, `FanPilot ${v}`), isReady ? ' is ready to install' : ' is available'),
+    h('button', { class: 'btn primary sm', title: isReady ? 'Start setup' : 'Download the update and start setup', onclick: runUpdate }, isReady ? 'Install' : 'Update'),
+    isReady ? null : h('button', { class: 'btn ghost sm icon', title: 'Dismiss', 'aria-label': 'Dismiss', onclick: () => { localStorage.setItem(UPDATE_KEY, v); updateUpdate(); } }, icon('x', 14))));
 }
 function boostMenu(anchor) {
   const active = !!S.tick?.boostUntil;
@@ -195,9 +205,10 @@ function updateBanners() {
   if (S.config && !S.config.controlEnabled) list.push(banner('info', 'pause', [h('b', null, 'Fan control paused. '), 'Every fan is on BIOS control.'],
     [h('button', { class: 'btn sm', onclick: () => guard(api.post('/api/control/enabled', { enabled: true }), 'Fan control resumed') }, 'Resume')]));
   const managed = t?.controls?.some(c => !['bios', 'paused'].includes(c.state));
-  if (st?.conflicts?.length && managed && !dismissed.has('conflict')) {
+  if (st?.conflicts?.length && managed && S.config?.warnOtherFanApps && !dismissed.has('conflict')) {
     list.push(banner('warn', 'alert', [h('b', null, `${st.conflicts.join(', ')} ${st.conflicts.length > 1 ? 'are' : 'is'} also running. `),
-      `If two apps write to the same fan they fight over it. ${keepCoolOn() ? 'Leave shared fans out of Keep Cool (⋯ on the fan)' : 'Keep shared fans on BIOS mode here'}, or close the other app.`], [], 'conflict'));
+      `If two apps write to the same fan they fight over it. ${keepCoolOn() ? 'Leave shared fans out of Keep Cool (⋯ on the fan)' : 'Keep shared fans on BIOS mode here'}, or close the other app. `,
+      h('span', { class: 'hint' }, 'You can turn this warning off in ', h('a', { href: '#/settings?show=fan-apps' }, 'Settings'), '.')], [], 'conflict'));
   }
   if (st && !st.elevated && !dismissed.has('elev')) list.push(banner('warn', 'shield', [h('b', null, 'Limited access. '), 'The service is not running as administrator, so motherboard sensors and fan control are unavailable. Install it with FanPilot-Setup.exe.'], [], 'elev'));
   if (st && st.elevated && !st.pawnIO && !dismissed.has('pawn')) list.push(banner('warn', 'info', [h('b', null, 'PawnIO driver not found. '), 'Motherboard (Super I/O) sensors and fan headers need it. Run FanPilot-Setup.exe or install PawnIO from pawnio.eu.'], [], 'pawn'));
@@ -255,6 +266,7 @@ on('config', () => {
 on('meta', () => { if (!current?.pending) current?.meta?.(); });
 on('conn', ok => { updateBanners(); updateRail(); if (ok) loadStatus(); });
 on('status', () => { updateBanners(); updateUpdate(); updateRail(); });
+on('update', updateUpdate);
 on('host', () => current?.host?.());
 
 addEventListener('hashchange', mountPage);

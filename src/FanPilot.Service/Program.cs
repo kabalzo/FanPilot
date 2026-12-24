@@ -72,6 +72,8 @@ builder.Services.AddSingleton<ProcessSampler>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<ProcessSampler>());
 builder.Services.AddSingleton<UpdateChecker>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<UpdateChecker>());
+builder.Services.AddSingleton<UpdateDownloader>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<UpdateDownloader>());
 builder.Services.AddHostedService<Maintenance>();
 
 var app = builder.Build();

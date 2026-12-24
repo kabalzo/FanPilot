@@ -53,6 +53,8 @@
 #endif
 #define UninstKey "Software\Microsoft\Windows\CurrentVersion\Uninstall\" + Copy(AppGuid, 2) + "_is1"
 
+#define ReleasesUrl "https://github.com/kabalzo/FanPilot/releases"
+
 [Setup]
 AppId={#AppGuid}
 AppName={#AppTitle}
@@ -61,7 +63,7 @@ AppVerName={#AppTitle} {#AppVersion}
 AppPublisher=FanPilot
 AppPublisherURL=https://github.com/kabalzo/FanPilot
 AppSupportURL=https://github.com/kabalzo/FanPilot/issues
-AppUpdatesURL=https://github.com/kabalzo/FanPilot/releases
+AppUpdatesURL={#ReleasesUrl}
 AppComments=Hardware monitor and fan control
 VersionInfoVersion={#AppVersion}
 VersionInfoDescription={#AppTitle} Setup
@@ -104,6 +106,10 @@ Type: filesandordirs; Name: "{app}\wwwroot"
 ; Left over from installs made with install.bat (1.2.0 and earlier).
 Type: files; Name: "{app}\install.bat"
 Type: files; Name: "{app}\uninstall.bat"
+
+[UninstallDelete]
+; Updates downloaded by the service.
+Type: filesandordirs; Name: "{app}\updates"
 
 [Files]
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Excludes: "nssm.exe,*.pdb"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -447,8 +453,32 @@ begin
   end;
 end;
 
+procedure ReleasesLinkClick(Sender: TObject; const Link: string; LinkType: TSysLinkType);
+var
+  Code: Integer;
+begin
+  // As the signed-in user, not as administrator.
+  ShellExecAsOriginalUser('open', '{#ReleasesUrl}', '', '', SW_SHOWNORMAL, ewNoWait, Code);
+end;
+
+// "Releases on GitHub" at the bottom left of every page.
+procedure AddReleasesLink;
+var
+  Link: TNewLinkLabel;
+begin
+  Link := TNewLinkLabel.Create(WizardForm);
+  Link.Parent := WizardForm;
+  Link.Caption := '<a>Releases on GitHub</a>';
+  Link.OnLinkClick := @ReleasesLinkClick;
+  Link.UseVisualStyle := True; // a link colour that is readable in dark mode
+  Link.Left := WizardForm.ClientWidth - WizardForm.CancelButton.Left - WizardForm.CancelButton.Width;
+  Link.Top := WizardForm.CancelButton.Top + (WizardForm.CancelButton.Height - Link.Height) div 2;
+  Link.Anchors := [akLeft, akBottom];
+end;
+
 procedure InitializeWizard;
 begin
+  AddReleasesLink;
   DownloadPage := CreateDownloadPage(SetupMessage(msgWizardPreparing), 'Downloading the .NET 10 runtime that FanPilot needs...', nil);
   DownloadPage.ShowBaseNameInsteadOfUrl := True;
   if InstalledVersion <> '' then

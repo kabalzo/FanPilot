@@ -61,6 +61,8 @@ public sealed class AppConfig
     public string ActiveProfileId { get; set; } = "default";
     public List<FanProfile> Profiles { get; set; } = new();
     public SafetyConfig Safety { get; set; } = new();
+    /// <summary>Show a banner while other fan software runs and FanPilot controls a fan.</summary>
+    public bool WarnOtherFanApps { get; set; } = true;
 
     // --- Alerts ---
     public List<AlertRule> Alerts { get; set; } = new();

@@ -147,7 +147,8 @@ a:hover { text-decoration: underline; }
 .update-bar .txt { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .update-bar .txt b { font-weight: 600; }
 .update-bar .btn { flex: none; }
-.update-bar a.btn:hover { text-decoration: none; }
+.update-bar progress { width: 90px; height: 6px; flex: none; accent-color: var(--accent); }
+.update-bar .pct { width: 38px; flex: none; text-align: right; color: var(--text-2); }
 /* Not enough room next to the buttons: the update bar gets its own row under them. */
 @media (max-width: 1300px) {
   .topbar:has(.update-bar) { flex-wrap: wrap; height: auto; padding-top: 10px; padding-bottom: 10px; }
