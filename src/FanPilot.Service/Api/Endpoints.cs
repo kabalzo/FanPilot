@@ -236,6 +236,10 @@ public static class Endpoints
             await Task.WhenAny(u.CheckAsync(), Task.Delay(3000));
             return Results.Ok();
         });
+        api.MapPost("/updates/check-now", async (UpdateChecker u) =>
+            await u.CheckNowAsync() is { } error
+                ? Results.Json(new { error }, Json.Compact, statusCode: 502)
+                : Results.Json(new { available = u.Available }, Json.Compact));
 
         // ---- history
         api.MapGet("/history", (string ids, long? from, long? to, int? points, HistoryStore db, ConfigStore c) =>
@@ -553,7 +557,7 @@ public static class Endpoints
         return Results.Json(new
         {
             version = UpdateChecker.Current.ToString(3),
-            update = !cfg.CheckForUpdates || !updates.Checked ? null
+            update = !updates.Checked ? null
                 : new { available = updates.Available, url = UpdateChecker.ReleasesUrl },
             startedAt = e.StartedAt.ToUnixTimeMilliseconds(),
             ready = s.Ready,

@@ -1,3 +1,4 @@
+using System.Net;
 using System.Text.Json;
 using FanPilot.Service.Config;
 
@@ -5,7 +6,8 @@ namespace FanPilot.Service;
 
 /// <summary>
 /// Asks GitHub for the newest FanPilot release: once when the service starts and once each time the tray app
-/// launches (with Fast Startup the service hibernates instead of starting again). Only when the setting is on.
+/// launches (with Fast Startup the service hibernates instead of starting again), only when the setting is on.
+/// Settings can also check on demand.
 /// </summary>
 public sealed class UpdateChecker(ConfigStore config, IHostApplicationLifetime life, ILogger<UpdateChecker> log) : IHostedService
 {
@@ -43,6 +45,39 @@ public sealed class UpdateChecker(ConfigStore config, IHostApplicationLifetime l
         }
     }
 
+    /// <summary>Checks right away, even when the automatic check is off. Returns what went wrong, or null.</summary>
+    public async Task<string?> CheckNowAsync()
+    {
+        try
+        {
+            await UpdateAsync(life.ApplicationStopping);
+            return null;
+        }
+        catch (Exception ex)
+        {
+            log.LogInformation("Update check failed: {Error}", ex.Message);
+            return ex switch
+            {
+                HttpRequestException { StatusCode: HttpStatusCode.Forbidden or HttpStatusCode.TooManyRequests } =>
+                    "GitHub is limiting requests from your network. Try again in an hour.",
+                HttpRequestException { StatusCode: { } code } => $"GitHub answered with an error ({(int)code}). Try again later.",
+                HttpRequestException or OperationCanceledException => "Couldn't reach GitHub. Check your internet connection.",
+                _ => "GitHub sent an unexpected answer. Try again later.",
+            };
+        }
+    }
+
+    private async Task UpdateAsync(CancellationToken ct)
+    {
+        var latest = await FetchAsync(ct);
+        lock (_gate)
+        {
+            _latest = latest;
+            _checkedTick = Environment.TickCount64;
+        }
+        log.LogInformation("Update check: latest release is {Latest}, this is {Current}", latest, Current);
+    }
+
     private async Task RunAsync()
     {
         var ct = life.ApplicationStopping;
@@ -53,9 +88,7 @@ public sealed class UpdateChecker(ConfigStore config, IHostApplicationLifetime l
             {
                 await Task.Delay(wait, ct);
                 if (!config.Current.CheckForUpdates) return;
-                _latest = await FetchAsync(ct);
-                _checkedTick = Environment.TickCount64;
-                log.LogInformation("Update check: latest release is {Latest}, this is {Current}", _latest, Current);
+                await UpdateAsync(ct);
                 return;
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }

@@ -173,8 +173,19 @@ function diagnostics() {
     await put({ checkForUpdates: on }, 'Saved');
     if (on) { await api.post('/api/updates/check').catch(() => {}); renderDiag(); }
   };
+  const checkNow = async e => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    try {
+      const r = await guard(api.post('/api/updates/check-now'));
+      toast(r.available ? `FanPilot ${r.available} is available` : 'FanPilot is up to date', r.available ? 'info' : 'ok');
+      renderDiag();
+    } catch { /* guard showed it */ } finally { btn.disabled = false; }
+  };
   return section('About & diagnostics', null,
-    setRow('Check for updates', 'Asks GitHub for a newer release once each time FanPilot starts', toggle(S.config.checkForUpdates, setCheck)),
+    setRow('Check for updates', 'Asks GitHub for a newer release once each time FanPilot starts', h('div', { class: 'row' },
+      h('button', { class: 'btn', onclick: checkNow }, icon('refresh', 15), 'Check now'),
+      toggle(S.config.checkForUpdates, setCheck))),
     diagEl);
 }
 async function renderDiag() {

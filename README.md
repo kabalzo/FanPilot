@@ -62,7 +62,7 @@ Uninstalling asks whether to delete settings and history, and keeps them by defa
 Each time FanPilot starts it asks GitHub once whether there is a newer release. If there is, a banner
 in the top bar links to the download; dismiss it and it stays away until the release after that. The request
 contains nothing about you or your PC, and nothing is downloaded or installed by itself. Turn it off in
-**Settings → About & diagnostics → Check for updates**. The installed version is shown next to the FanPilot name.
+**Settings → About & diagnostics → Check for updates**; **Check now** there still works. The installed version is shown next to the FanPilot name.
 
 ### From the command line
 ```
