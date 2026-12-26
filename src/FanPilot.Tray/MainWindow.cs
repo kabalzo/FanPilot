@@ -19,6 +19,7 @@ internal sealed class MainWindow : Form
     private Rectangle _restore;
     private bool _restoreMax;
     private string _pageBeforeCompact = "#/overview";
+    private bool _topMostBeforeCompact;
     private bool _offlineShown;
     private bool _dark = true;
     private readonly System.Windows.Forms.Timer _retry = new() { Interval = 3000 };
@@ -43,7 +44,7 @@ internal sealed class MainWindow : Form
 
         var wa = Screen.PrimaryScreen!.WorkingArea;
         var saved = settings.Bounds;
-        if (saved is { } r && Screen.AllScreens.Any(s => s.WorkingArea.IntersectsWith(r)) && r.Width >= 340 && r.Height >= 320)
+        if (saved is { } r && Reachable(r) && r.Width >= 340 && r.Height >= 320)
             Bounds = r;
         else
         {
@@ -54,9 +55,17 @@ internal sealed class MainWindow : Form
 
         _web = new WebView2 { Dock = DockStyle.Fill, DefaultBackgroundColor = BackColor };
         Controls.Add(_web);
-        _retry.Tick += async (_, _) => { if (_offlineShown && await _app.Client.PingAsync()) Navigate(); };
+        _retry.Tick += (_, _) => { if (_offlineShown) Navigate(); };
+        _web.KeyDown += (_, e) => { if (_offlineShown) LayoutKeys(e); }; // the form never sees keys that are pressed in the page
         Load += async (_, _) => await InitAsync();
     }
+
+    /// <summary>True when enough of the title bar is on a screen to grab it.</summary>
+    private static bool Reachable(Rectangle r) => Screen.AllScreens.Any(s =>
+    {
+        var title = Rectangle.Intersect(s.WorkingArea, new Rectangle(r.X, r.Y, r.Width, 32));
+        return title.Width >= 120 && title.Height >= 16;
+    });
 
     /// <summary>Show without taking focus (used by the self-test).</summary>
     [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
@@ -89,6 +98,7 @@ internal sealed class MainWindow : Form
             var env = await CoreWebView2Environment.CreateAsync(null, dataDir);
             await _web.EnsureCoreWebView2Async(env);
         }
+        catch (Exception) when (IsDisposed || Disposing || _closing) { return; } // closed while the browser engine was starting
         catch (WebView2RuntimeNotFoundException)
         {
             _app.Notify("FanPilot", "The Microsoft Edge WebView2 Runtime is missing, so the dashboard opens in your browser instead.", 1);
@@ -104,7 +114,9 @@ internal sealed class MainWindow : Form
             return;
         }
 
+        if (IsDisposed || _closing) return;
         var core = _web.CoreWebView2;
+        core.ProcessFailed += OnProcessFailed;
         var s = core.Settings;
         s.IsStatusBarEnabled = false;
         s.IsZoomControlEnabled = true;
@@ -123,18 +135,24 @@ internal sealed class MainWindow : Form
         core.NavigationStarting += (_, e) =>
         {
             if (e.Uri.StartsWith("data:", StringComparison.Ordinal) || e.Uri == "about:blank") return;
-            if (!IsAppUrl(e.Uri)) { e.Cancel = true; OpenExternal(e.Uri); }
+            if (IsAppUrl(e.Uri)) return;
+            e.Cancel = true;
+            // The dashboard goes to its new address itself after the port was changed.
+            if (Uri.TryCreate(e.Uri, UriKind.Absolute, out var u) && _app.Client.Knows(u)) BeginInvoke(Reconnect);
+            else OpenExternal(e.Uri);
         };
+        core.SourceChanged += (_, _) => CurrentHash();
         core.NavigationCompleted += (_, e) =>
         {
             if (!IsAppUrl(core.Source)) return;
+            if (e.WebErrorStatus == CoreWebView2WebErrorStatus.OperationCanceled) return; // another page is on its way
             if (!e.IsSuccess) ShowOffline();
             else
             {
                 _offlineShown = false;
                 _retry.Stop();
                 PostLayout();
-                if (_pendingLayout != null) { var l = _pendingLayout; _pendingLayout = null; ApplyLayout(l); }
+                if (_pendingLayout != null) { var l = _pendingLayout; ApplyLayout(l, toggle: false); }
             }
         };
         core.WebMessageReceived += OnMessage;
@@ -142,19 +160,63 @@ internal sealed class MainWindow : Form
         Navigate();
     }
 
+    private bool _closing;
+    private DateTime _lastCrash;
+
+    private void OnProcessFailed(object? sender, CoreWebView2ProcessFailedEventArgs e)
+    {
+        bool again = (DateTime.UtcNow - _lastCrash).TotalSeconds < 30;
+        switch (e.ProcessFailedKind)
+        {
+            case CoreWebView2ProcessFailedKind.BrowserProcessExited:
+                // The control is dead for good: replace the window, unless that just happened.
+                BeginInvoke(() => _app.ReopenMain(this, reopen: DateTime.UtcNow - OpenedAt > TimeSpan.FromSeconds(30)));
+                break;
+            case CoreWebView2ProcessFailedKind.RenderProcessExited:
+            case CoreWebView2ProcessFailedKind.RenderProcessUnresponsive when !again:
+                _lastCrash = DateTime.UtcNow;
+                // Reloading must wait until this event is over. After two crashes in a row, wait a little.
+                var t = new System.Windows.Forms.Timer { Interval = again ? 10_000 : 100 };
+                t.Tick += (_, _) => { t.Dispose(); if (!IsDisposed && !_closing) try { _web.CoreWebView2?.Reload(); } catch { /* it exited as well */ } };
+                t.Start();
+                break;
+        }
+    }
+
+    private DateTime OpenedAt { get; } = DateTime.UtcNow;
+
     private bool IsAppUrl(string uri) =>
         Uri.TryCreate(uri, UriKind.Absolute, out var u) && u.Scheme == "http" &&
         u.Host == _app.Client.BaseUri.Host && u.Port == _app.Client.BaseUri.Port;
 
+    /// <summary>The service is at another address now.</summary>
+    public void Reconnect()
+    {
+        if (!_offlineShown) _startHash = _layout == "compact" ? "#/compact" : CurrentHash();
+        Navigate();
+    }
+
     private async void Navigate()
     {
         if (_web.CoreWebView2 == null) return;
-        _app.Client.Rediscover();
+        await _app.Client.RediscoverAsync();
         if (!await _app.Client.PingAsync()) { if (!_offlineShown) ShowOffline(); return; }
         _web.CoreWebView2?.Navigate(new Uri(_app.Client.BaseUri, _startHash).ToString());
     }
 
-    public void NavigatePage(string page)
+    /// <summary>The small always-on-top widget is shown.</summary>
+    public bool Compact => _layout == "compact";
+
+    /// <summary>Shows a page that was asked for outside the window. The compact widget has no room for one, so it becomes the normal window again.</summary>
+    public void OpenPage(string page)
+    {
+        page = page.TrimStart('#', '/');
+        if (_layout != "compact" || page.StartsWith("compact", StringComparison.Ordinal)) { NavigatePage(page); return; }
+        _pageBeforeCompact = "#/" + page;
+        ApplyLayout("restore");
+    }
+
+    private void NavigatePage(string page)
     {
         _startHash = "#/" + page.TrimStart('#', '/');
         if (_web.CoreWebView2 == null || _offlineShown) return;
@@ -256,12 +318,17 @@ internal sealed class MainWindow : Form
     /// <summary>
     /// full | max | center | left | right | top | bottom | tl | tr | bl | br | compact | restore
     /// </summary>
-    public void ApplyLayout(string name)
+    /// <param name="toggle">Asking for the full screen or compact layout again leaves it.</param>
+    public void ApplyLayout(string name, bool toggle = true)
     {
+        _pendingLayout = null; // the latest choice counts
         if (!Visible) Show();
         if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
-        if (name == "full" && _layout == "full") name = "restore";
-        if (name == "compact" && _layout == "compact") name = "restore";
+        if (name == _layout && IsSpecial)
+        {
+            if (!toggle) { Activate(); return; }
+            name = "restore";
+        }
 
         var screen = Screen.FromControl(this);
         var wa = screen.WorkingArea;
@@ -271,7 +338,7 @@ internal sealed class MainWindow : Form
         // leave special modes
         if (previous == "compact" && name != "compact")
         {
-            TopMost = false;
+            TopMost = _topMostBeforeCompact;
             NavigatePage(_pageBeforeCompact.TrimStart('#', '/'));
         }
         if (FormBorderStyle != FormBorderStyle.Sizable) FormBorderStyle = FormBorderStyle.Sizable;
@@ -284,6 +351,12 @@ internal sealed class MainWindow : Form
                 Bounds = screen.Bounds;
                 break;
             case "max":
+                if (previous is "compact" or "full" && !_restore.IsEmpty)
+                {
+                    // Otherwise un-maximizing would lead back to that size.
+                    WindowState = FormWindowState.Normal;
+                    Bounds = _restore;
+                }
                 WindowState = FormWindowState.Maximized;
                 break;
             case "restore":
@@ -295,8 +368,9 @@ internal sealed class MainWindow : Form
             case "compact":
                 _pageBeforeCompact = CurrentHash();
                 WindowState = FormWindowState.Normal;
-                var cs = new Size(Scale(380), Scale(600));
+                var cs = new Size(Scale(380), Math.Min(Scale(600), wa.Height - 2 * Scale(12))); // the title bar must stay on the screen
                 Snap(new Rectangle(wa.Right - cs.Width - Scale(12), wa.Bottom - cs.Height - Scale(12), cs.Width, cs.Height));
+                _topMostBeforeCompact = TopMost;
                 TopMost = true;
                 NavigatePage("compact");
                 break;
@@ -340,28 +414,36 @@ internal sealed class MainWindow : Form
 
     private int Scale(int v) => (int)Math.Round(v * DeviceDpi / 96.0);
 
+    private string? _lastHash;
+
     private string CurrentHash()
     {
         try
         {
             var src = _web.CoreWebView2?.Source;
             if (src != null && Uri.TryCreate(src, UriKind.Absolute, out var u) && u.Fragment.Length > 1 && !u.Fragment.StartsWith("#/compact"))
-                return u.Fragment;
+                return _lastHash = u.Fragment;
         }
         catch { /* ignore */ }
-        return "#/overview";
+        return _lastHash ?? _startHash; // the page that says the service isn't running has none
     }
 
     protected override void OnKeyDown(KeyEventArgs e)
     {
-        // The page handles F11/Escape itself; these work even while it is loading or offline.
+        LayoutKeys(e);
+        base.OnKeyDown(e);
+    }
+
+    /// <summary>The dashboard handles F11/Escape itself; this is for while it is loading or the service doesn't answer.</summary>
+    private void LayoutKeys(KeyEventArgs e)
+    {
         if (e.KeyCode == Keys.F11) { ApplyLayout("full"); e.Handled = true; }
         else if (e.KeyCode == Keys.Escape && _layout == "full") { ApplyLayout("restore"); e.Handled = true; }
-        base.OnKeyDown(e);
     }
 
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
+        _closing = true;
         _retry.Stop();
         Rectangle b = IsSpecial ? _restore : WindowState == FormWindowState.Normal ? Bounds : RestoreBounds;
         bool max = IsSpecial ? _restoreMax : WindowState == FormWindowState.Maximized;

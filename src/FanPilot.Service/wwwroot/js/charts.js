@@ -36,11 +36,20 @@ const TSTEPS = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 1
 function timeTicks(t0, t1, width) {
   const want = Math.max(2, Math.floor(width / 90));
   const step = TSTEPS.find(s => (t1 - t0) / s <= want) || TSTEPS[TSTEPS.length - 1];
-  const tz = new Date().getTimezoneOffset() * 60000;
+  const tz = ms => new Date(ms).getTimezoneOffset() * 60000; // then, not now: it changes twice a year
   const ticks = [];
-  let t = Math.ceil((t0 - tz) / step) * step + tz;
-  if (step >= 86400000) { const d = new Date(t0); d.setHours(0, 0, 0, 0); t = d.getTime(); while (t < t0) t += step; }
-  for (; t <= t1; t += step) ticks.push(t);
+  if (step >= 86400000) {
+    // By calendar day: a day is 23 or 25 hours long when the clocks change.
+    const d = new Date(t0);
+    d.setHours(0, 0, 0, 0);
+    for (; d.getTime() <= t1; d.setDate(d.getDate() + step / 86400000)) if (d.getTime() >= t0) ticks.push(d.getTime());
+    return { ticks, step };
+  }
+  for (let local = Math.ceil((t0 - tz(t0)) / step) * step, last = t0 - 1; ; local += step) {
+    const t = local + tz(local + tz(local));
+    if (t > t1) break;
+    if (t > last) ticks.push(last = t); // an hour that is skipped would come twice
+  }
   return { ticks, step };
 }
 function timeLabel(ms, step) {
@@ -51,6 +60,11 @@ function timeLabel(ms, step) {
   if (step < 60000) o.second = '2-digit';
   return d.toLocaleTimeString([], o);
 }
+// Zooming the page, or moving its window to another monitor, can change the scale without changing any size.
+const shown = new Set();
+setInterval(() => { for (const chart of shown) if (chart.w && wrongScale(chart)) chart.draw(); }, 500);
+const wrongScale = chart => chart.cv.width !== Math.round(chart.w * dpr()) || chart.cv.height !== Math.round(chart.hgt * dpr());
+
 const bisect = (arr, x) => { let lo = 0, hi = arr.length - 1; while (lo < hi) { const m = (lo + hi) >> 1; if (arr[m] < x) lo = m + 1; else hi = m; } return lo; };
 
 /**
@@ -64,7 +78,7 @@ export class TimeChart {
     this.el = h('div', { class: 'tchart' }, this.cv, this.tip);
     host.append(this.el);
     this.data = { t: [], series: [], step: 1000 };
-    this.hiddenIds = new Set();
+    this.hiddenIds = this.o.hiddenIds ?? new Set();
     this.events = [];
     this.refs = [];
     this.cross = null;
@@ -72,9 +86,10 @@ export class TimeChart {
     this.drag = null;
     this.ro = new ResizeObserver(() => this.resize());
     this.ro.observe(this.el);
+    shown.add(this);
     this.bind();
   }
-  destroy() { this.ro.disconnect(); this.el.remove(); }
+  destroy() { shown.delete(this); this.ro.disconnect(); this.el.remove(); }
   setData(d, x0, x1) {
     this.data = d;
     this.x0 = x0 ?? d.t[0] ?? Date.now() - 600000;
@@ -92,12 +107,11 @@ export class TimeChart {
     if (!w) return;
     this.w = w;
     this.hgt = this.o.height;
-    const r = dpr();
-    this.cv.width = Math.round(w * r);
-    this.cv.height = Math.round(this.hgt * r);
+    this.fit();
     this.cv.style.height = this.hgt + 'px';
     this._draw();
   }
+  fit() { this.cv.width = Math.round(this.w * dpr()); this.cv.height = Math.round(this.hgt * dpr()); }
   draw() {
     if (this._raf) return;
     this._raf = requestAnimationFrame(() => { this._raf = 0; this._draw(); });
@@ -132,6 +146,7 @@ export class TimeChart {
 
   _draw() {
     if (!this.w) return;
+    if (wrongScale(this)) this.fit();
     const ctx = this.cv.getContext('2d');
     const r = dpr();
     ctx.setTransform(r, 0, 0, r, 0, 0);
@@ -191,6 +206,11 @@ export class TimeChart {
 
     const { t, step } = this.data;
     const gap = Math.max(step * 3.5, 5000);
+    // Older readings can be further apart than the newer ones ("Log every" goes up to 60 s): evenly spaced ones belong together.
+    const apart = (a, b) => {
+      const d = t[b] - t[a];
+      return d > gap && !(d <= 75000 && (t[a] - t[a - 1] >= d / 2 || t[b + 1] - t[b] >= d / 2));
+    };
     // reference lines under data
     for (const ref of this.refs) {
       const y = Y(ref.value);
@@ -215,7 +235,7 @@ export class TimeChart {
           seg = [];
         };
         for (let i = 0; i < t.length; i++) {
-          if (s.min[i] == null || s.max[i] == null || (seg.length && t[i] - t[seg[seg.length - 1]] > gap)) flush();
+          if (s.min[i] == null || s.max[i] == null || (seg.length && apart(seg[seg.length - 1], i))) flush();
           if (s.min[i] != null && s.max[i] != null) seg.push(i);
         }
         flush();
@@ -226,13 +246,13 @@ export class TimeChart {
       ctx.lineJoin = 'round';
       ctx.lineCap = 'round';
       ctx.beginPath();
-      let pen = false, prevT = 0;
+      let pen = false, prev = 0;
       for (let i = 0; i < t.length; i++) {
         const v = s.avg[i];
         if (v == null) { pen = false; continue; }
         const x = X(t[i]), y = Y(v);
-        if (!pen || t[i] - prevT > gap) ctx.moveTo(x, y); else ctx.lineTo(x, y);
-        pen = true; prevT = t[i];
+        if (!pen || apart(prev, i)) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+        pen = true; prev = i;
       }
       ctx.stroke();
     }
@@ -342,7 +362,16 @@ export class TimeChart {
       if (e.button !== 0 || !this.data.t.length) return;
       this.cv.setPointerCapture(e.pointerId);
       const [px] = pos(e);
-      this.drag = { a: this.timeAt(px), b: this.timeAt(px), x: px };
+      this.drag = { a: this.timeAt(px), b: this.timeAt(px), x: px, sel: this.sel };
+    });
+    // The finger turned out to scroll the page.
+    this.cv.addEventListener('pointercancel', () => {
+      if (!this.drag) return;
+      this.sel = this.drag.sel;
+      this.drag = this.cross = null;
+      this.tip.hidden = true;
+      this.o.onCross?.(null, this);
+      this.draw();
     });
     this.cv.addEventListener('pointerup', e => {
       if (!this.drag) return;
@@ -435,9 +464,12 @@ export class CurveEditor {
     this.hover = -1;
     this.ro = new ResizeObserver(() => this.resize());
     this.ro.observe(this.el);
+    shown.add(this);
     this.bind();
   }
-  destroy() { this.ro.disconnect(); this.el.remove(); }
+  /** What the arrow keys changed is reported a moment later: do it now. */
+  flush() { if (this._ct) { clearTimeout(this._ct); this._ct = 0; this.commit(); } }
+  destroy() { shown.delete(this); this.flush(); this.ro.disconnect(); this.el.remove(); }
   set(points, { readOnly = false, band = null, step = false } = {}) {
     this.points = points.map(p => ({ t: p.t, p: p.p }));
     this.readOnly = readOnly;
@@ -449,14 +481,15 @@ export class CurveEditor {
   resize() {
     const w = this.el.clientWidth, hh = this.cv.clientHeight || 300;
     if (!w) return;
-    const r = dpr();
     this.w = w; this.hgt = hh;
-    this.cv.width = Math.round(w * r); this.cv.height = Math.round(hh * r);
+    this.fit();
     this._draw();
   }
+  fit() { this.cv.width = Math.round(this.w * dpr()); this.cv.height = Math.round(this.hgt * dpr()); }
   draw() { if (!this._raf) this._raf = requestAnimationFrame(() => { this._raf = 0; this._draw(); }); }
-  get tMin() { return Math.min(20, ...this.points.map(p => p.t - 5)); }
-  get tMax() { return Math.max(100, ...this.points.map(p => p.t + 5)); }
+  // While a point is dragged the axis stands still; otherwise it would run away from the pointer.
+  get tMin() { return this.axis ? this.axis[0] : Math.min(20, ...this.points.map(p => p.t - 5)); }
+  get tMax() { return this.axis ? this.axis[1] : Math.max(100, ...this.points.map(p => p.t + 5)); }
   geom() {
     const pad = { l: 44, r: 16, t: 14, b: 28 };
     const W = this.w - pad.l - pad.r, H = this.hgt - pad.t - pad.b;
@@ -471,6 +504,7 @@ export class CurveEditor {
   }
   _draw() {
     if (!this.w) return;
+    if (wrongScale(this)) this.fit();
     const ctx = this.cv.getContext('2d');
     const r = dpr();
     ctx.setTransform(r, 0, 0, r, 0, 0);
@@ -569,7 +603,7 @@ export class CurveEditor {
       const [px, py] = pos(e);
       const i = this.hit(px, py);
       this.active = i;
-      if (i >= 0) { dragging = true; this.cv.setPointerCapture(e.pointerId); }
+      if (i >= 0) { dragging = this.dragging = true; this.axis = [this.tMin, this.tMax]; this.cv.setPointerCapture(e.pointerId); }
       this.draw();
     });
     this.cv.addEventListener('pointermove', e => {
@@ -578,7 +612,7 @@ export class CurveEditor {
         const g = this.geom(), i = this.active, pts = this.points;
         let t = g.T(px), p = g.P(py);
         const lo = i > 0 ? pts[i - 1].t + 1 : -20, hi = i < pts.length - 1 ? pts[i + 1].t - 1 : 150;
-        t = Math.max(lo, Math.min(hi, Math.round(t)));
+        t = Math.max(lo, this.tMin, Math.min(hi, this.tMax, Math.round(t)));
         p = Math.max(0, Math.min(100, Math.round(p)));
         pts[i] = { t, p };
         this.onChange?.(pts);
@@ -591,7 +625,9 @@ export class CurveEditor {
       if (i !== this.hover) { this.hover = i; this.cv.style.cursor = i >= 0 ? 'grab' : 'crosshair'; this.draw(); }
       this.showTip(i, px, py);
     });
-    this.cv.addEventListener('pointerup', () => { if (dragging) { dragging = false; this.commit(); } });
+    const drop = () => { if (dragging) { dragging = this.dragging = false; this.axis = null; this.draw(); this.commit(); } };
+    this.cv.addEventListener('pointerup', drop);
+    this.cv.addEventListener('pointercancel', drop);
     this.cv.addEventListener('pointerleave', () => { if (!dragging) { this.hover = -1; this.tip.hidden = true; this.draw(); } });
     this.cv.addEventListener('dblclick', e => {
       if (this.readOnly) return;
@@ -613,7 +649,15 @@ export class CurveEditor {
       if (i >= 0) { e.preventDefault(); this.remove(i); }
     });
     this.cv.addEventListener('keydown', e => {
-      if (this.readOnly || this.active < 0) return;
+      if (this.readOnly || !this.points.length) return;
+      if (e.key === ' ' || (this.active < 0 && e.key.startsWith('Arrow'))) {
+        e.preventDefault();
+        this.active = (this.active + (e.shiftKey ? this.points.length - 1 : 1)) % this.points.length;
+        if (this.active < 0) this.active = this.points.length - 1;
+        this.draw();
+        return;
+      }
+      if (this.active < 0) return;
       const i = this.active, pts = this.points;
       const d = { ArrowUp: [0, 1], ArrowDown: [0, -1], ArrowLeft: [-1, 0], ArrowRight: [1, 0] }[e.key];
       if (d) {
@@ -625,7 +669,7 @@ export class CurveEditor {
       } else if (e.key === 'Delete' || e.key === 'Backspace') { e.preventDefault(); this.remove(i); }
     });
   }
-  commitSoon() { clearTimeout(this._ct); this._ct = setTimeout(() => this.commit(), 400); }
+  commitSoon() { clearTimeout(this._ct); this._ct = setTimeout(() => { this._ct = 0; this.commit(); }, 400); }
   remove(i) {
     if (this.points.length <= 2) return;
     this.points.splice(i, 1);

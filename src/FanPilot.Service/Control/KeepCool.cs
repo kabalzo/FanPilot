@@ -22,6 +22,7 @@ internal sealed partial class KeepCool
     private const double Price = 5;        // dB of noise worth spending per °C once a part reaches the moderate line.
     private const double RoomNoise = 0.17; // Sound energy of a ~700 RPM fan: being quieter than the room gains nothing.
     private const double Step = 2.5;       // % between the speeds considered.
+    private const double UnknownStart = 60; // % to begin with when the chip doesn't tell how fast a fan runs.
 
     /// <summary>One temperature and the limits of its colour band.</summary>
     private sealed class Reading
@@ -29,6 +30,7 @@ internal sealed partial class KeepCool
         public required string Id;
         public required double Lo, Mid, Full, Moderate, Knee, Hot;
         public double? Fast, Slow;
+        public double LostFor;
         /// <summary>Fans act over a minute or more, so short bursts are ignored unless they are large.</summary>
         public double? Temp => Slow is double s ? Math.Max(s, Fast!.Value - 10) : null;
     }
@@ -41,6 +43,8 @@ internal sealed partial class KeepCool
         public string? PowerId;
         public double Tau;                 // seconds for a fan change to show in the temperature
         public double? PowerFast, PowerSlow;
+        /// <summary>A graphics card that repeats an old temperature, so it may be hot.</summary>
+        public bool Stuck;
         /// <summary>The reading closest to (or furthest past) its moderate line.</summary>
         public Reading? Worst => Readings.Where(x => x.Temp != null).OrderByDescending(x => (x.Temp!.Value - x.Lo) / (x.Moderate - x.Lo)).FirstOrDefault();
         public bool SteadyLoad => PowerId == null || (PowerSlow is > 5 and double s && Math.Abs(PowerFast!.Value - s) <= 0.12 * s);
@@ -53,7 +57,7 @@ internal sealed partial class KeepCool
         public required List<string> Ids;
         public required double Floor, Ceil, NoiseWeight;
         public required Func<double, double> Rpm;
-        public bool CaseFan;
+        public bool CaseFan, Pump;
         public double MaxRpm;
         public double Out, Goal;
         public bool Started;
@@ -121,27 +125,42 @@ internal sealed partial class KeepCool
     /// <summary>
     /// Advances by <paramref name="dt"/> seconds and returns the speed per control id.
     /// A null speed means the hardware's own control should run that fan for now.
-    /// With <paramref name="hold"/> something else drives the fans (a test job, boost, safety): just keep track.
     /// </summary>
-    public Dictionary<string, double?> Tick(AppConfig cfg, HardwareMonitor hw, HashSet<string> fans, Func<string, float?> get, double dt, bool hold)
+    /// <param name="full">Something else (boost, safety) runs every fan at 100 %: just keep track.</param>
+    /// <param name="testing">The fan a test job is driving, if any. The others keep their speed meanwhile, unless a part gets hot.</param>
+    public Dictionary<string, double?> Tick(AppConfig cfg, HardwareMonitor hw, HashSet<string> fans, Func<string, float?> get, double dt, bool full, string? testing)
     {
+        bool hold = full || testing != null;
         Learned = null;
         SteadyFound = null;
         if (!ReferenceEquals(cfg, _cfg) || hw.Version != _version || !fans.SetEquals(_fans)) Build(cfg, hw, fans, get);
         _time += dt;
 
-        foreach (var p in _parts) Measure(p, get, dt);
+        foreach (var p in _parts)
+        {
+            Measure(p, get, dt);
+            p.Stuck = p.Key.StartsWith("gpu:", StringComparison.Ordinal) && hw.Index.TryGetValue(p.Readings[0].Id, out var i) && hw.IsStale(i);
+        }
         foreach (var u in _units)
         {
-            double duty = u.Ids.Select(i => (double?)get(i)).Where(v => v != null).DefaultIfEmpty(u.Out).Average()!.Value;
-            if (!u.Started || hold)
+            // Many chips don't tell the speed while they control a fan themselves, and a test's speed says nothing about what is needed.
+            bool tested = testing != null && u.Ids.Contains(testing);
+            double? read = tested ? null : u.Ids.Select(i => (double?)get(i)).Where(v => v != null).DefaultIfEmpty(null).Average();
+            double duty = read ?? (u.Started ? u.Out : u.Pump ? 100 : UnknownStart);
+            if (!u.Started || full)
             {
-                u.Out = duty;
+                u.Out = Math.Max(duty, u.Floor);
                 u.Goal = Math.Clamp(duty, u.Floor, u.Ceil);
                 // Don't spin up fans that a cool card has stopped already.
-                if (!u.Started && duty < 1 && OwnPart(u) is { } own && IsCool(own, 0)) StartRest(u);
+                if (!u.Started && read < 1 && OwnPart(u) is { } own && IsCool(own, 0)) StartRest(u);
                 u.Started = true;
-                _quietSince = _time;
+            }
+            if (hold) _quietSince = _time;
+            // Too hot to just wait for the end of the test.
+            if (testing != null && !full && !tested && !u.Resting && u.Links.Keys.Any(p => p.Readings.Any(r => r.Temp >= r.Knee)))
+            {
+                u.Goal = u.Ceil;
+                Move(u, dt);
             }
             if (!hold) Rest(u, duty, dt);
             double g = Resistance(u, duty);
@@ -220,9 +239,11 @@ internal sealed partial class KeepCool
 
         // ---- parts
         _parts = new();
+        var cpus = SensorPicker.CpuTemps(hw.Sensors);
         Reading? Read(SensorInfo s)
         {
-            if (TempBands.For(s) is not { } band || cfg.SensorPrefs.GetValueOrDefault(s.Id)?.Hidden == true) return null;
+            // Hiding a sensor also keeps it out of this, except the CPU's own: its cooler can't work without it.
+            if (TempBands.For(s) is not { } band || (!cpus.Contains(s.Id) && cfg.SensorPrefs.GetValueOrDefault(s.Id)?.Hidden == true)) return null;
             band = TempBands.Effective(band, cfg);
             double span = Math.Max(9, band.Moderate - Ambient), m = band.Moderate;
             var old = oldParts.Values.SelectMany(p => p.Readings).FirstOrDefault(r => r.Id == s.Id);
@@ -230,7 +251,7 @@ internal sealed partial class KeepCool
             {
                 Id = s.Id, Lo = m - span / 3, Mid = m - span / 6, Moderate = m,
                 Full = Math.Max(m - span / 6 + 1, m - TempBands.Hysteresis), // a little below the line, so normal jitter stays cool
-                Knee = Math.Max(m, band.Hot - 10), Hot = Math.Max(band.Hot, m + 1), Fast = old?.Fast, Slow = old?.Slow,
+                Knee = Math.Max(m, band.Hot - 10), Hot = Math.Max(band.Hot, m + 1), Fast = old?.Fast, Slow = old?.Slow, LostFor = old?.LostFor ?? 0,
             };
         }
         void Add(string key, string name, IEnumerable<SensorInfo> sensors, string? power, double tau)
@@ -242,9 +263,14 @@ internal sealed partial class KeepCool
         }
         bool Is(SensorInfo s, string band) => TempBands.For(s)?.Key == band;
         var temps = hw.Sensors.Where(s => s.Type == "Temperature").ToList();
-        var cpu = SensorPicker.CpuTemp(hw.Sensors);
-        if (cpu != null)
-            Add("cpu", "CPU", temps.Where(s => s.Id == cpu).Concat(temps.Where(s => s.HardwareType != "Cpu" && Is(s, "coolant"))), SensorPicker.CpuPower(hw.Sensors), 75);
+        for (int n = 0; n < cpus.Count; n++)
+        {
+            // A second processor is a part of its own: it has its own load, and can lose its sensor by itself.
+            var own = hw.Sensors[hw.Index[cpus[n]]];
+            Add(n == 0 ? "cpu" : "cpu:" + own.HardwareId, n == 0 ? "CPU" : $"CPU {n + 1}",
+                temps.Where(s => s.Id == own.Id).Concat(temps.Where(s => n == 0 && s.HardwareType != "Cpu" && !s.HardwareType.StartsWith("Gpu", StringComparison.Ordinal) && Is(s, "coolant"))),
+                SensorPicker.CpuPower(hw.Sensors.Where(s => s.HardwareId == own.HardwareId).ToList()), 75);
+        }
         foreach (var gpu in temps.Where(s => s.HardwareType.StartsWith("Gpu", StringComparison.Ordinal) && s.HardwareType != "GpuIntel").GroupBy(s => s.HardwareId))
             Add("gpu:" + gpu.Key, "GPU", gpu.OrderBy(s => Is(s, "gpu") ? 0 : 1),
                 hw.Sensors.FirstOrDefault(s => s.HardwareId == gpu.Key && s.Type == "Power" && s.Name.Contains("Package", StringComparison.OrdinalIgnoreCase))?.Id, 30);
@@ -258,8 +284,9 @@ internal sealed partial class KeepCool
         var profile = cfg.Profiles.FirstOrDefault(p => p.Id == cfg.ActiveProfileId) ?? cfg.Profiles[0];
         string Label(SensorInfo s) => FanController.DisplayName(cfg, hw, s.Id);
         bool IsGpu(SensorInfo s) => s.HardwareType.StartsWith("Gpu", StringComparison.Ordinal);
-        bool Cooler(SensorInfo s) => CpuCooler().IsMatch(s.Name) || CpuCooler().IsMatch(Label(s));
-        bool Pump(SensorInfo s) => s.Name.Contains("pump", StringComparison.OrdinalIgnoreCase) || Label(s).Contains("pump", StringComparison.OrdinalIgnoreCase);
+        // A name of your own says what is really connected; the header's name only what the board's maker had in mind.
+        bool Cooler(SensorInfo s) => CpuCooler().IsMatch(FanController.OwnName(cfg, hw, s.Id) ?? s.Name);
+        bool Pump(SensorInfo s) => FanController.IsPump(cfg, hw, s.Id);
         bool anyCooler = infos.Any(s => !IsGpu(s) && Cooler(s) && !Pump(s));
         int caseFans = Math.Max(1, infos.Count(s => !IsGpu(s) && !Cooler(s) && !Pump(s)));
 
@@ -268,7 +295,7 @@ internal sealed partial class KeepCool
             var list = g.ToList();
             var first = list[0];
             bool gpu = IsGpu(first), pump = !gpu && Pump(first);
-            double floor = 0, ceil = 100, steady = 0;
+            double floor = 0, ceil = 100, steady = 0, must = 0;
             foreach (var s in list)
             {
                 var def = profile.Controls.FirstOrDefault(c => c.ControlId == s.Id);
@@ -276,7 +303,9 @@ internal sealed partial class KeepCool
                 double hwMin = 0;
                 try { hwMin = hw.Controls[s.Id].MinSoftwareValue; } catch { /* not reported */ }
                 // Never stop a fan: starting and stopping is more noticeable than a slow, steady spin.
-                double min = pump ? 60 : meta?.StartPercent is double start ? Math.Max(25, start + 5) : 30;
+                double min = pump ? FanJob.PumpMinimum : meta?.StartPercent is double start ? Math.Max(25, start + 5) : 30;
+                // A lower maximum doesn't count against these: the pump would run too slowly, or the fan would never start.
+                must = Math.Max(must, pump ? FanJob.PumpMinimum : meta?.StartPercent is not null ? min : 0);
                 floor = new[] { floor, min, def?.MinPercent ?? 0, def?.ZeroRpmBelow ?? 0, double.IsFinite(hwMin) ? hwMin : 0 }.Max();
                 ceil = Math.Min(ceil, def?.MaxPercent ?? 100);
                 steady = Math.Max(steady, meta?.SteadyMin ?? 0);
@@ -284,14 +313,14 @@ internal sealed partial class KeepCool
             var old = oldUnits.GetValueOrDefault(g.Key);
             if (old is { SteadySaved: false }) steady = Math.Max(steady, old.SteadyMin); // found, but not confirmed yet
             floor = Math.Max(floor, steady);
-            ceil = Math.Clamp(ceil, 20, 100);
+            ceil = Math.Clamp(Math.Max(ceil, must), 20, 100);
             floor = Math.Min(floor, ceil);
             var unit = new Unit
             {
                 Key = g.Key, Name = gpu && list.Count > 1 ? "GPU fans" : Label(first), Ids = list.Select(s => s.Id).ToList(),
-                CaseFan = !gpu && !pump && !Cooler(first), Floor = floor, Ceil = ceil, NoiseWeight = list.Count * (pump ? 0.03 : 1),
+                CaseFan = !gpu && !pump && !Cooler(first), Pump = pump, Floor = floor, Ceil = ceil, NoiseWeight = list.Count * (pump ? 0.03 : 1),
                 Rpm = RpmOf(cfg, hw, first, get, old),
-                Out = old?.Out ?? 0, Goal = Math.Clamp(old?.Goal ?? 0, floor, ceil), Started = old?.Started ?? false,
+                Out = Math.Max(old?.Out ?? 0, floor), Goal = Math.Clamp(old?.Goal ?? 0, floor, ceil), Started = old?.Started ?? false,
                 Resting = old?.Resting ?? false, RestSince = old?.RestSince ?? 0, CoolFor = old?.CoolFor ?? 0, LoudFor = old?.LoudFor ?? 0, RestWait = old?.RestWait ?? 300,
                 FanIds = list.Select(s => FanController.PairedFan(cfg, hw, s.Id, out _)).OfType<string>().ToList(),
                 Running = old?.Running ?? new(), WatchedAt = old?.WatchedAt ?? -1, Settled = old?.Settled ?? 0, Still = old?.Still ?? 0, Even = old?.Even ?? 0,
@@ -302,15 +331,15 @@ internal sealed partial class KeepCool
             {
                 // Starting estimates; tests correct them.
                 double f = gpu ? (p.Key == g.Key ? 0.15 : 0)
-                    : pump ? (p.Key == "cpu" ? 0.05 : 0)
-                    : Cooler(first) ? (p.Key == "cpu" ? 0.15 : 0)
-                    : (p.Key == "case" ? 0.2 : p.Key == "cpu" && !anyCooler ? 0.2 : 0.06) / caseFans;
+                    : pump ? (IsCpu(p) ? 0.05 : 0)
+                    : Cooler(first) ? (IsCpu(p) ? 0.15 : 0)
+                    : (p.Key == "case" ? 0.2 : IsCpu(p) && !anyCooler ? 0.2 : 0.06) / caseFans;
                 if (f <= 0) continue;
                 var fit = cfg.CoolFits.GetValueOrDefault(p.Key + "|" + g.Key);
                 var was = old?.Links.FirstOrDefault(x => x.Key.Key == p.Key).Value;
                 unit.Links[p] = new Link { F = fit?.F ?? f, Sd = fit?.Sd ?? Math.Max(0.03, f * 0.6), N = fit?.N ?? 0, Max = 0.5, Lag1 = was?.Lag1, Lag2 = was?.Lag2, NextTest = was?.NextTest ?? 0 };
             }
-            if (unit.Links.Count > 0) _units.Add(unit);
+            if (unit.Links.Count > 0 || (!gpu && _parts.All(p => p.Key != "cpu"))) _units.Add(unit); // without a CPU sensor: SensorLost
         }
         if (_test != null)
         {
@@ -347,7 +376,13 @@ internal sealed partial class KeepCool
     {
         foreach (var r in p.Readings)
         {
-            if (get(r.Id) is not (> 5 and < 125 and float v)) { r.Fast = r.Slow = null; continue; }
+            if (get(r.Id) is not (> 5 and < 125 and float v)) 
+            {
+                // A warm drive or board that stops answering counts as warm as it was: a drive above 100 °C gives no reading either.
+                if (CurveEngine.Lost(r.LostFor += dt, dt) && !(p.Key == "case" && r.Slow >= r.Lo)) r.Fast = r.Slow = null;
+                continue;
+            }
+            r.LostFor = 0;
             r.Fast = Follow(r.Fast, v, dt, 5);
             r.Slow = Follow(r.Slow, v, dt, p.Tau * 0.6);
         }
@@ -467,7 +502,7 @@ internal sealed partial class KeepCool
             foreach (var r in p.Readings)
                 if (r.Temp is double t) up = Math.Max(up, t >= r.Knee ? 10 : t >= r.Moderate + 5 ? 2 : 0);
         // Lost the CPU or GPU temperature: the caller decides what is safe, so don't slow down meanwhile.
-        if (u.Links.Keys.Any(Lost)) down = 0;
+        if (u.Links.Keys.Any(p => Misses(u, p))) down = 0;
         u.Out = u.Out < u.Goal ? Math.Min(u.Goal, u.Out + up * dt) : Math.Max(u.Goal, u.Out - down * dt);
     }
 
@@ -510,17 +545,26 @@ internal sealed partial class KeepCool
             if (_test?.Unit == u) { _test = null; _nextTest = _time + 180; }
             _quietSince = _time;
         }
-        else if (!u.SteadySaved && u.Even >= 30 && u.Out <= u.SteadyMin + 1)
+        else if (!u.SteadySaved && SteadyFound == null && u.Even >= 30 && u.Out <= u.SteadyMin + 1)
         {
             u.SteadySaved = true;
             SteadyFound = (u.Ids, u.Name, u.SteadyMin);
         }
     }
 
+    private static bool IsCpu(Part p) => p.Key == "cpu" || p.Key.StartsWith("cpu:", StringComparison.Ordinal);
+
     private static bool Lost(Part p) => p.Key != "case" && p.Readings[0].Slow == null;
 
-    /// <summary>True when a part this fan cools has no temperature reading.</summary>
-    public bool SensorLost(string controlId) => _units.FirstOrDefault(u => u.Ids.Contains(controlId)) is { } u && u.Links.Keys.Any(Lost);
+    /// <summary>
+    /// The fan can't do its work without this part's temperature. A card that simply gives none counts only for its own fans: it may be
+    /// switched off, or built into the processor.
+    /// </summary>
+    private static bool Misses(Unit u, Part p) => Lost(p) && (u.Key == p.Key || p.Stuck || !p.Key.StartsWith("gpu:", StringComparison.Ordinal));
+
+    /// <summary>True when a part this fan cools has no temperature reading, or there is no CPU sensor at all.</summary>
+    public bool SensorLost(string controlId) => _units.FirstOrDefault(u => u.Ids.Contains(controlId)) is { } u &&
+        (u.Links.Keys.Any(p => Misses(u, p)) || (!u.Key.StartsWith("gpu:", StringComparison.Ordinal) && _parts.All(p => p.Key != "cpu")));
 
     // ------------------------------------------------------------------ tests: how much does this fan matter?
 

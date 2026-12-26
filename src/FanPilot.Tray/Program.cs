@@ -39,13 +39,14 @@ internal static class Program
         var selftest = args.FirstOrDefault(a => a.StartsWith("--selftest=", StringComparison.Ordinal));
         if (selftest != null) { ApplicationConfiguration.Initialize(); return SelfTest.Run(selftest[11..], url); }
 #endif
-        using var mutex = new Mutex(true, @"Local\FanPilot.Tray." + sid, out bool first);
+        // With --url it watches another service (a build being tested) and runs next to the normal tray app.
+        using var mutex = new Mutex(true, @"Local\FanPilot.Tray." + sid + (url == null ? "" : "." + Uri.EscapeDataString(url)), out bool first);
         if (!first)
         {
             // Already running: hand the request to the running instance.
-            if (background) return 0;
-            Send(exit ? "exit" : $"open|{page}|{layout}");
-            return 0;
+            if (background || url != null) return 0;
+            Task.Run(() => Send(exit ? "exit" : $"open|{page}|{layout}")).Wait(5000); // another user's program can have that name and never read
+            return exit ? 100 : 0; // setup asks whether there was one to close
         }
         if (exit) return 0;
 
@@ -60,8 +61,9 @@ internal static class Program
     {
         try
         {
-            using var client = new NamedPipeClientStream(".", TrayContext.PipeName, PipeDirection.Out);
+            using var client = new NamedPipeClientStream(".", TrayContext.PipeName, PipeDirection.Out, PipeOptions.None, TokenImpersonationLevel.Identification); // whoever has that name must not act as this user
             client.Connect(2000);
+            Native.AllowSetForegroundWindow(-1);
             using var w = new StreamWriter(client) { AutoFlush = true };
             w.WriteLine(command);
         }

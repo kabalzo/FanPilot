@@ -63,6 +63,15 @@ internal sealed class FlyoutForm : Form
         Hide();
     }
 
+    /// <summary>Alt+F4: the panel is used again.</summary>
+    protected override void OnFormClosing(FormClosingEventArgs e)
+    {
+        base.OnFormClosing(e);
+        if (e.CloseReason != CloseReason.UserClosing) return;
+        e.Cancel = true;
+        Hide();
+    }
+
     protected override void OnVisibleChanged(EventArgs e)
     {
         base.OnVisibleChanged(e);
@@ -116,8 +125,13 @@ internal sealed class FlyoutForm : Form
         if (themeChanged) ApplyBorder();
         if (Visible)
         {
-            var size = Measure();
-            if (size != Size) { var r = Bounds; Bounds = new Rectangle(r.X, r.Bottom - size.Height, size.Width, size.Height); }
+            var size = Measure(Screen.FromRectangle(Bounds).WorkingArea);
+            if (size != Size)
+            {
+                var r = Bounds;
+                var wa = Screen.FromRectangle(r).WorkingArea;
+                Bounds = new Rectangle(r.X, Math.Max(wa.Top, Math.Min(r.Bottom, wa.Bottom) - size.Height), size.Width, size.Height);
+            }
             Invalidate();
         }
     }
@@ -139,27 +153,57 @@ internal sealed class FlyoutForm : Form
     // ---------------------------------------------------------------- layout
     private const float Width96 = 316, Pad = 14, Row = 23, GroupGap = 10, GroupTitle = 20, BarW = 54, Footer = 48;
 
-    private Size Measure()
+    private const int MaxAlerts = 5;
+    /// <summary>The rows that fit on the screen, and how many don't.</summary>
+    private List<GroupInfo> _groups = [];
+    private int _more;
+
+    private Size Measure(Rectangle workArea)
     {
         EnsureFonts();
         float h = Pad + 22 + 18; // title + status line
         if (_offline != null) h += 10 + 22 + 18;
         else if (_s is { Ready: true })
         {
-            int lines = (_s.Safety?.Active == true ? 1 : 0) + (_s.Alerts?.Count ?? 0) + (_s.Job != null ? 1 : 0);
+            int alerts = _s.Alerts?.Count ?? 0;
+            int lines = (_s.Safety?.Active == true ? 1 : 0) + Math.Min(alerts, MaxAlerts) + (alerts > MaxAlerts ? 1 : 0) + (_s.Job != null ? 1 : 0);
             if (lines > 0) h += 8 + lines * 21;
-            foreach (var g in _s.Groups ?? []) h += GroupGap + GroupTitle + g.Items.Count * Row;
+            float room = workArea.Height / _scale - 2 * 10 - h - 12 - Footer;
+            var all = _s.Groups ?? [];
+            _groups = Fit(all, room);
+            _more = 0;
+            if (_groups.Sum(g => g.Items.Count) < all.Sum(g => g.Items.Count))
+            {
+                _groups = Fit(all, room - Row);
+                _more = all.Sum(g => g.Items.Count) - _groups.Sum(g => g.Items.Count);
+                h += Row;
+            }
+            h += _groups.Sum(g => GroupGap + GroupTitle + g.Items.Count * Row);
         }
         else h += 10 + 22;
         h += 12 + Footer; // footer buttons
         return new Size(S(Width96), S(h));
     }
 
+    private static List<GroupInfo> Fit(List<GroupInfo> groups, float room)
+    {
+        var fit = new List<GroupInfo>();
+        foreach (var g in groups)
+        {
+            int rows = Math.Min(g.Items.Count, (int)((room - GroupGap - GroupTitle) / Row));
+            if (rows <= 0) break;
+            fit.Add(g with { Items = g.Items.GetRange(0, rows) });
+            if (rows < g.Items.Count) break;
+            room -= GroupGap + GroupTitle + rows * Row;
+        }
+        return fit;
+    }
+
 #if DEBUG
     /// <summary>Renders the flyout off-screen (self-test).</summary>
-    public Bitmap Snapshot()
+    public Bitmap Snapshot(Rectangle? workArea = null)
     {
-        Size = Measure();
+        Size = Measure(workArea ?? Screen.PrimaryScreen!.WorkingArea);
         var bmp = new Bitmap(Width, Height);
         DrawToBitmap(bmp, new Rectangle(Point.Empty, Size));
         return bmp;
@@ -168,13 +212,13 @@ internal sealed class FlyoutForm : Form
 
     public void ShowNear(Rectangle? icon)
     {
-        var size = Measure();
         Point anchor;
         if (icon is { } r) anchor = new Point(r.Left + r.Width / 2, r.Top + r.Height / 2);
         else { GetCursorPos(out anchor); }
         var screen = Screen.FromPoint(anchor);
         var wa = screen.WorkingArea;
         var b = screen.Bounds;
+        var size = Measure(wa);
         int gap = S(10);
         Point loc;
         if (wa.Bottom < b.Bottom) loc = new Point(anchor.X - size.Width / 2, wa.Bottom - size.Height - gap);
@@ -204,42 +248,44 @@ internal sealed class FlyoutForm : Form
         float y = pad;
 
         // header
-        TextRenderer.DrawText(g, "FanPilot", _title, new Point(pad, (int)y), _p.Text, TextFormatFlags.NoPadding);
+        TextRenderer.DrawText(g, "FanPilot", _title, new Point(pad, (int)y), _p.Text, TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
         string right = _s?.Common?.Profile?.Name is { } pn ? pn : "";
         if (right.Length > 0)
         {
-            var rw = TextRenderer.MeasureText(g, right, _body, Size.Empty, TextFormatFlags.NoPadding).Width;
+            int title = TextRenderer.MeasureText(g, "FanPilot", _title, Size.Empty, TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix).Width;
+            var rw = Math.Min(TextRenderer.MeasureText(g, right, _body, Size.Empty, TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix).Width, w - pad * 2 - title - S(24));
             int px = w - pad - rw;
             // profile chip
             using (var path = IconRenderer.RoundRect(new RectangleF(px - S(8), y - S(1), rw + S(16), S(21)), S(10)))
             using (var br = new SolidBrush(_p.Surface2))
                 g.FillPath(br, path);
-            TextRenderer.DrawText(g, right, _body, new Point(px, (int)y + S(2)), _p.Text2, TextFormatFlags.NoPadding);
+            TextRenderer.DrawText(g, right, _body, new Rectangle(px, (int)y + S(2), rw, S(18)), _p.Text2, TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
         }
         y += S(22);
-        TextRenderer.DrawText(g, StatusLine(), _small, new Rectangle(pad, (int)y, w - pad * 2, S(16)), _p.Text3, TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
+        TextRenderer.DrawText(g, StatusLine(), _small, new Rectangle(pad, (int)y, w - pad * 2, S(16)), _p.Text3, TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
         y += S(18);
 
         if (_offline != null)
         {
             y += S(10);
             Dot(g, pad + S(4), y + S(10), _p.Crit);
-            TextRenderer.DrawText(g, _offline, _bold, new Point(pad + S(14), (int)y + S(2)), _p.Text, TextFormatFlags.NoPadding);
+            TextRenderer.DrawText(g, _offline, _bold, new Point(pad + S(14), (int)y + S(2)), _p.Text, TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
             y += S(22);
-            TextRenderer.DrawText(g, "Start it below, or right-click the icon for options.", _small, new Point(pad + S(14), (int)y), _p.Text2, TextFormatFlags.NoPadding);
+            TextRenderer.DrawText(g, "Start it below, or right-click the icon for options.", _small, new Point(pad + S(14), (int)y), _p.Text2, TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
             y += S(18);
         }
         else if (_s is not { Ready: true })
         {
             y += S(10);
-            TextRenderer.DrawText(g, _s?.Status ?? "Starting…", _body, new Point(pad, (int)y), _p.Text2, TextFormatFlags.NoPadding);
+            TextRenderer.DrawText(g, _s?.Status ?? "Starting…", _body, new Point(pad, (int)y), _p.Text2, TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
             y += S(22);
         }
         else
         {
             var notes = new List<(Color c, string text)>();
             if (_s.Safety?.Active == true) notes.Add((_p.Crit, "Safety override — " + (_s.Safety.Reason ?? "fans at 100%")));
-            foreach (var a in _s.Alerts ?? []) notes.Add((a.Level == "critical" ? _p.Crit : _p.Warn, $"{a.Name}: {a.Message}"));
+            foreach (var a in (_s.Alerts ?? []).Take(MaxAlerts)) notes.Add((a.Level == "critical" ? _p.Crit : _p.Warn, $"{a.Name}: {a.Message}"));
+            if (_s.Alerts?.Count > MaxAlerts) notes.Add((_p.Warn, $"{_s.Alerts.Count - MaxAlerts} more alerts"));
             if (_s.Job != null) notes.Add((_p.Accent, _s.Job));
             if (notes.Count > 0)
             {
@@ -247,25 +293,25 @@ internal sealed class FlyoutForm : Form
                 foreach (var (c, text) in notes)
                 {
                     Dot(g, pad + S(4), y + S(9), c);
-                    TextRenderer.DrawText(g, text, _body, new Rectangle(pad + S(14), (int)y, w - pad * 2 - S(14), S(20)), _p.Text, TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
+                    TextRenderer.DrawText(g, text, _body, new Rectangle(pad + S(14), (int)y, w - pad * 2 - S(14), S(20)), _p.Text, TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
                     y += S(21);
                 }
             }
 
             // value column width across all groups
             int valW = S(60);
-            foreach (var gr in _s.Groups ?? [])
+            foreach (var gr in _groups)
                 foreach (var it in gr.Items)
-                    valW = Math.Max(valW, TextRenderer.MeasureText(g, it.Text, _bold, Size.Empty, TextFormatFlags.NoPadding).Width);
+                    valW = Math.Max(valW, TextRenderer.MeasureText(g, it.Text, _bold, Size.Empty, TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix).Width);
             int barW = S(BarW), valX = w - pad - valW, barX = valX - S(10) - barW;
 
-            foreach (var gr in _s.Groups ?? [])
+            foreach (var gr in _groups)
             {
                 y += S(GroupGap);
-                TextRenderer.DrawText(g, gr.Title.ToUpperInvariant(), _small, new Point(pad, (int)y + S(3)), _p.Text3, TextFormatFlags.NoPadding);
+                TextRenderer.DrawText(g, gr.Title.ToUpperInvariant(), _small, new Point(pad, (int)y + S(3)), _p.Text3, TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
                 using (var pen = new Pen(_p.Border))
                 {
-                    int tw = TextRenderer.MeasureText(g, gr.Title.ToUpperInvariant(), _small, Size.Empty, TextFormatFlags.NoPadding).Width;
+                    int tw = TextRenderer.MeasureText(g, gr.Title.ToUpperInvariant(), _small, Size.Empty, TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix).Width;
                     g.DrawLine(pen, pad + tw + S(8), y + S(10), w - pad, y + S(10));
                 }
                 y += S(GroupTitle);
@@ -279,12 +325,12 @@ internal sealed class FlyoutForm : Form
                     int subW = 0;
                     if (sub != null)
                     {
-                        subW = TextRenderer.MeasureText(g, sub, _small, Size.Empty, TextFormatFlags.NoPadding).Width;
+                        subW = TextRenderer.MeasureText(g, sub, _small, Size.Empty, TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix).Width;
                         int sx = barX - S(8) - subW;
                         if (temp && it.Sev == 2) { Dot(g, sx - S(7), mid, _p.TempHot); subW += S(10); }
-                        TextRenderer.DrawText(g, sub, _small, new Point(sx, mid - S(7)), _p.Text2, TextFormatFlags.NoPadding);
+                        TextRenderer.DrawText(g, sub, _small, new Point(sx, mid - S(7)), _p.Text2, TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
                     }
-                    TextRenderer.DrawText(g, it.Label, _body, new Rectangle(pad, rowTop, barX - pad - S(12) - subW, rowH), _p.Text, TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis | TextFormatFlags.VerticalCenter);
+                    TextRenderer.DrawText(g, it.Label, _body, new Rectangle(pad, rowTop, barX - pad - S(12) - subW, rowH), _p.Text, TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis | TextFormatFlags.VerticalCenter);
                     // bar
                     float bh = S(4);
                     using (var track = IconRenderer.RoundRect(new RectangleF(barX, mid - bh / 2, barW, bh), bh / 2))
@@ -298,9 +344,14 @@ internal sealed class FlyoutForm : Form
                         g.FillPath(fb, fill);
                     }
                     var valColor = temp && it.Sev >= 0 ? _p.TempColor(it.Sev) : _p.Text;
-                    TextRenderer.DrawText(g, it.Text, _bold, new Rectangle(valX, rowTop, valW, rowH), valColor, TextFormatFlags.NoPadding | TextFormatFlags.Right | TextFormatFlags.VerticalCenter);
+                    TextRenderer.DrawText(g, it.Text, _bold, new Rectangle(valX, rowTop, valW, rowH), valColor, TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix | TextFormatFlags.Right | TextFormatFlags.VerticalCenter);
                     y += rowH;
                 }
+            }
+            if (_more > 0)
+            {
+                TextRenderer.DrawText(g, $"{_more} more: open the dashboard", _small, new Rectangle(pad, (int)y, w - pad * 2, S(Row)), _p.Text3, TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix | TextFormatFlags.VerticalCenter);
+                y += S(Row);
             }
         }
 
@@ -330,7 +381,7 @@ internal sealed class FlyoutForm : Form
             using (var br = new SolidBrush(bg))
                 g.FillPath(br, path);
             TextRenderer.DrawText(g, text, primary ? _bold : _body, r, primary ? Color.White : _p.Text,
-                TextFormatFlags.NoPadding | TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
+                TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix | TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
         }
     }
 

@@ -71,6 +71,24 @@ internal static class Native
     [DllImport("user32.dll")]
     public static extern bool SetForegroundWindow(IntPtr hWnd);
 
+    /// <summary>Lets another process (-1: any) come to the front, which only the one the user just started may do.</summary>
+    [DllImport("user32.dll")]
+    public static extern bool AllowSetForegroundWindow(int processId);
+
+    [DllImport("wtsapi32.dll", CharSet = CharSet.Unicode)]
+    private static extern bool WTSQuerySessionInformation(IntPtr server, int session, int infoClass, out IntPtr buffer, out int bytes);
+    [DllImport("wtsapi32.dll")]
+    private static extern void WTSFreeMemory(IntPtr memory);
+
+    /// <summary>Whether someone is using this Windows session right now. With several users signed in, the others are disconnected.</summary>
+    public static bool SessionActive()
+    {
+        const int currentSession = -1, connectState = 8;
+        if (!WTSQuerySessionInformation(IntPtr.Zero, currentSession, connectState, out var p, out _)) return true;
+        try { return Marshal.ReadInt32(p) == 0; }
+        finally { WTSFreeMemory(p); }
+    }
+
     [DllImport("user32.dll")]
     public static extern bool GetCursorPos(out Point pt);
 
@@ -118,7 +136,7 @@ internal static class Native
     [DllImport("user32.dll")]
     public static extern uint GetDpiForWindow(IntPtr hwnd);
 
-    public const int SW_SHOWNOACTIVATE = 4;
+    public const int SW_SHOWNOACTIVATE = 4, SW_RESTORE = 9;
     [DllImport("user32.dll")]
     public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
 

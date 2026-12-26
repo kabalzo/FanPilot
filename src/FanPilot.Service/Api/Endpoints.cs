@@ -41,23 +41,53 @@ public sealed class SettingsDto
 
 public sealed record SensorPrefDto(string Id, string? Name, bool? Hidden);
 public sealed record ListsDto(List<string>? DashboardSensors, List<string>? TraySensors, string? TrayIconSensor, bool? ClearTrayIcon);
-public sealed record ControlMetaDto(string Id, string? Name, string? PairedFanId, bool? ClearPair, List<string>? FollowerFanIds, bool? CoolExclude);
+public sealed record ControlMetaDto(string Id, string? Name, string? PairedFanId, bool? ClearPair, List<string>? FollowerFanIds, bool? CoolExclude, bool? Pump);
 public sealed record NewProfileDto(string? Name, string? CopyFrom);
 public sealed record EnabledDto(bool Enabled);
 public sealed record BoostDto(double Minutes);
 public sealed record JobDto(string? ControlId, bool All = false);
-public sealed record PurgeDto(bool All);
+public sealed record PurgeDto(bool All, bool Force = false);
 
 public static class Endpoints
 {
+    /// <summary>By program name, only for programs FanPilot has seen. Null: it has no icon.</summary>
     private static readonly ConcurrentDictionary<string, byte[]?> IconCache = new(StringComparer.OrdinalIgnoreCase);
+    private const int MaxIcons = 500;
+
+    // The full hardware report takes seconds, and the fans wait for it: one at a time, and not again right away.
+    private static readonly SemaphoreSlim ReportGate = new(1, 1);
+    private static (long At, string Text)? _report;
+
+    // Other devices can only look, but looking costs memory too: a few of them at a time.
+    private static readonly SemaphoreSlim NetworkReads = new(3, 3);
+    private const int MaxNetworkStreams = 20;
+    private static int _networkStreams;
+
+    /// <summary>Reads that go through a lot of history: from the network only a few at a time, and until the answer is sent, because it is in memory that long.</summary>
+    private static async Task<IResult> Heavy(HttpContext ctx, Func<IResult> read)
+    {
+        if (Local(ctx)) return read();
+        await NetworkTurn(ctx);
+        try { await read().ExecuteAsync(ctx); }
+        finally { NetworkReads.Release(); }
+        return Results.Empty;
+    }
+
+    private static async Task NetworkTurn(HttpContext ctx)
+    {
+        if (!await NetworkReads.WaitAsync(TimeSpan.FromSeconds(20), ctx.RequestAborted))
+            throw new TimeoutException("Other devices are reading a lot of history now. Try again in a moment.");
+    }
+
+    private static bool Local(HttpContext ctx) => ctx.Items["local"] is true;
+    private static IResult OnlyLocal() => Results.Json(new { error = "Only available on the PC itself." }, Json.Compact, statusCode: 403);
 
     public static void Map(WebApplication app)
     {
         var api = app.MapGroup("/api");
 
         api.MapGet("/status", Status);
-        api.MapGet("/status/devices", async (Engine e) => Results.Json(await e.Invoke((hw, _) => hw.Timings().ToList()), Json.Compact));
+        api.MapGet("/status/devices", async (HttpContext ctx, Engine e) => !Local(ctx) ? OnlyLocal() : Results.Json(await e.Invoke((hw, _) => hw.Timings().ToList()), Json.Compact));
         api.MapGet("/meta", (Engine e) => Results.Json(Meta(e.Live), Json.Compact));
         api.MapGet("/snapshot", (Engine e, ConfigStore c) => Results.Json(Tick(e.Live, c.Version), Json.Compact));
         api.MapGet("/live", Live);
@@ -65,9 +95,13 @@ public static class Endpoints
 
         // ---- configuration
         api.MapGet("/config", (ConfigStore c) => Results.Json(new { version = c.Version, config = c.Current }, Json.Compact));
-        api.MapPut("/config/settings", (SettingsDto d, ConfigStore store) => Guard(() =>
+        api.MapPut("/config/settings", (SettingsDto d, ConfigStore store, ServiceInfo info) => Guard(store, () =>
         {
             var before = store.Current;
+            if (d.Port is < 1024 or > 65535) throw new InvalidOperationException("The port must be between 1024 and 65535.");
+            if (d.Port is int p && p != before.Port && Ports.IsBlocked(p)) throw new InvalidOperationException($"Browsers don't open port {p} for safety reasons. Choose a different one.");
+            if (d.Port is int wanted && wanted != before.Port && wanted != info.Port && !Ports.IsFree(wanted, d.LanAccess ?? before.LanAccess))
+                throw new InvalidOperationException($"Port {wanted} is used by another program. Choose a different one.");
             if (d.TempRanges != null) TempBands.Validate(d.TempRanges);
             var next = store.Mutate(c =>
             {
@@ -91,11 +125,12 @@ public static class Endpoints
                 if (d.Safety is { } s) c.Safety = s;
                 if (d.ControlEnabled is bool ce) c.ControlEnabled = ce;
             });
-            bool restart = before.Port != next.Port || before.LanAccess != next.LanAccess;
+            bool restart = next.Port != info.Port || next.LanAccess != info.Lan;
             return Results.Json(new { ok = true, restartRequired = restart }, Json.Compact);
         }));
-        api.MapPut("/config/sensor", (SensorPrefDto d, ConfigStore store) => Guard(() =>
+        api.MapPut("/config/sensor", (SensorPrefDto d, ConfigStore store) => Guard(store, () =>
         {
+            CheckId(d.Id);
             store.Mutate(c =>
             {
                 var p = c.SensorPrefs.TryGetValue(d.Id, out var x) ? x : new SensorPref();
@@ -106,24 +141,25 @@ public static class Endpoints
             });
             return Results.Ok();
         }));
-        api.MapPut("/config/lists", (ListsDto d, ConfigStore store) => Guard(() =>
+        api.MapPut("/config/lists", (ListsDto d, ConfigStore store) => Guard(store, () =>
         {
             store.Mutate(c =>
             {
                 if (d.DashboardSensors != null) c.DashboardSensors = d.DashboardSensors.Distinct().ToList();
                 if (d.TraySensors != null) c.TraySensors = d.TraySensors.Distinct().ToList();
-                if (d.TrayIconSensor != null) c.TrayIconSensor = d.TrayIconSensor;
+                if (d.TrayIconSensor is { Length: <= 300 }) c.TrayIconSensor = d.TrayIconSensor;
                 if (d.ClearTrayIcon == true) c.TrayIconSensor = null;
             });
             return Results.Ok();
         }));
-        api.MapPut("/config/alerts", (List<AlertRule> rules, ConfigStore store) => Guard(() =>
+        api.MapPut("/config/alerts", (List<AlertRule> rules, ConfigStore store) => Guard(store, () =>
         {
             store.Mutate(c => c.Alerts = rules);
             return Results.Json(store.Current.Alerts, Json.Compact);
         }));
-        api.MapPut("/config/control-meta", (ControlMetaDto d, ConfigStore store) => Guard(() =>
+        api.MapPut("/config/control-meta", (ControlMetaDto d, ConfigStore store) => Guard(store, () =>
         {
+            CheckId(d.Id);
             store.Mutate(c =>
             {
                 var m = c.ControlMeta.TryGetValue(d.Id, out var x) ? x : c.ControlMeta[d.Id] = new ControlMeta();
@@ -131,13 +167,14 @@ public static class Endpoints
                 if (d.PairedFanId != null) { m.PairedFanId = d.PairedFanId; m.NoReaction = false; }
                 if (d.ClearPair == true) { m.PairedFanId = null; m.NoReaction = false; }
                 if (d.CoolExclude is bool ex) m.CoolExclude = ex;
-                if (d.FollowerFanIds != null) ControlMeta.SetFollowers(c, d.Id, d.FollowerFanIds.Where(f => f != m.PairedFanId));
+                if (d.Pump is bool pump) m.Pump = pump;
+                if (d.FollowerFanIds != null) ControlMeta.SetFollowers(c, d.Id, d.FollowerFanIds.Where(f => f != null && f != m.PairedFanId));
             });
             return Results.Ok();
         }));
 
         // ---- profiles
-        api.MapPost("/profiles", (NewProfileDto d, ConfigStore store, Journal ev) => Guard(() =>
+        api.MapPost("/profiles", (NewProfileDto d, ConfigStore store, Journal ev) => Guard(store, () =>
         {
             var id = Guid.NewGuid().ToString("n")[..10];
             store.Mutate(c =>
@@ -146,12 +183,13 @@ public static class Endpoints
                 var p = src != null ? ConfigStore.Clone(src) : new FanProfile();
                 p.Id = id;
                 p.Name = string.IsNullOrWhiteSpace(d.Name) ? (src != null ? src.Name + " copy" : "New profile") : d.Name.Trim();
+                if (c.Profiles.Count >= 50) throw new InvalidOperationException("There can't be more than 50 profiles.");
                 if (d.CopyFrom == null && src != null) p.Controls.Clear(); // new profile: keep curves, start with fans on BIOS
                 c.Profiles.Add(p);
             });
             return Results.Json(new { id }, Json.Compact);
         }));
-        api.MapPut("/profiles/{id}", (string id, FanProfile p, ConfigStore store) => Guard(() =>
+        api.MapPut("/profiles/{id}", (string id, FanProfile p, ConfigStore store) => Guard(store, () =>
         {
             var next = store.Mutate(c =>
             {
@@ -162,7 +200,7 @@ public static class Endpoints
             });
             return Results.Json(next.Profiles.First(x => x.Id == id), Json.Compact);
         }));
-        api.MapDelete("/profiles/{id}", (string id, ConfigStore store) => Guard(() =>
+        api.MapDelete("/profiles/{id}", (string id, ConfigStore store) => Guard(store, () =>
         {
             store.Mutate(c =>
             {
@@ -171,7 +209,7 @@ public static class Endpoints
             });
             return Results.Ok();
         }));
-        api.MapPost("/profiles/{id}/activate", (string id, ConfigStore store, Journal ev) => Guard(() =>
+        api.MapPost("/profiles/{id}/activate", (string id, ConfigStore store, Journal ev) => Guard(store, () =>
         {
             var p = store.Current.Profiles.FirstOrDefault(x => x.Id == id) ?? throw new KeyNotFoundException("Profile not found.");
             if (store.Current.ActiveProfileId != id)
@@ -183,12 +221,12 @@ public static class Endpoints
         }));
 
         // ---- live control
-        api.MapPost("/control/enabled", (EnabledDto d, ConfigStore store) => Guard(() =>
+        api.MapPost("/control/enabled", (EnabledDto d, ConfigStore store) => Guard(store, () =>
         {
             store.Mutate(c => c.ControlEnabled = d.Enabled);
             return Results.Ok();
         }));
-        api.MapPost("/control/keep-cool", (EnabledDto d, ConfigStore store, Journal ev) => Guard(() =>
+        api.MapPost("/control/keep-cool", (EnabledDto d, ConfigStore store, Journal ev) => Guard(store, () =>
         {
             if (store.Current.KeepCool == d.Enabled && (!d.Enabled || store.Current.ControlEnabled)) return Results.Ok();
             store.Mutate(c =>
@@ -230,7 +268,18 @@ public static class Endpoints
             await e.Invoke((hw, _) => { hw.ResetMinMax(); return true; });
             return Results.Ok();
         });
-        api.MapGet("/report", async (Engine e) => Results.Text(await e.Invoke((hw, _) => hw.GetReport()), "text/plain"));
+        api.MapGet("/report", async (HttpContext ctx, Engine e) =>
+        {
+            if (!Local(ctx)) return OnlyLocal();
+            await ReportGate.WaitAsync(ctx.RequestAborted);
+            try
+            {
+                if (_report is not { } r || Environment.TickCount64 - r.At > 60_000)
+                    _report = r = (Environment.TickCount64, await e.Invoke((hw, _) => hw.GetReport()));
+                return Results.Text(r.Text, "text/plain");
+            }
+            finally { ReportGate.Release(); }
+        });
 
         api.MapPost("/updates/check", async (UpdateChecker u) =>
         {
@@ -242,51 +291,69 @@ public static class Endpoints
             await u.CheckNowAsync() is { } error
                 ? Results.Json(new { error }, Json.Compact, statusCode: 502)
                 : Results.Json(new { available = u.Available }, Json.Compact));
-        api.MapGet("/updates", (UpdateDownloader d) => Results.Json(d.State(), Json.Compact));
+        api.MapGet("/updates", (UpdateDownloader d) => Results.Text(JsonSerializer.Serialize<object?>(d.State(), Json.Compact), "application/json"));
         api.MapPost("/updates/download", (UpdateDownloader d) => { d.Start(); return Results.Json(d.State(), Json.Compact); });
         api.MapPost("/updates/install", async (UpdateDownloader d) =>
             await d.RequestInstallAsync() is { } error ? Results.Json(new { error }, Json.Compact, statusCode: 409) : Results.Ok());
         api.MapPost("/updates/claim", (UpdateDownloader d) => d.ClaimInstall() ? Results.Ok() : Results.Conflict());
 
         // ---- history
-        api.MapGet("/history", (string ids, long? from, long? to, int? points, HistoryStore db, ConfigStore c) =>
+        api.MapGet("/history", (HttpContext ctx, string ids, long? from, long? to, int? points, HistoryStore db, ConfigStore c) => Heavy(ctx, () =>
         {
             var idList = SplitIds(ids);
             long t = to ?? DateTimeOffset.UtcNow.ToUnixTimeSeconds();
             long f = from ?? t - 3600;
             return Results.Json(db.Query(idList, f, t, points ?? 800, c.Current), Json.Compact);
-        });
-        api.MapGet("/history/processes", (long from, long to, int? limit, string? sort, HistoryStore db) =>
-            Results.Json(db.QueryProcesses(from, to, limit ?? 15, sort ?? "cpu"), Json.Compact));
+        }));
+        api.MapGet("/history/processes", (HttpContext ctx, long from, long to, int? limit, string? sort, HistoryStore db) => Heavy(ctx, () =>
+            Results.Json(db.QueryProcesses(from, to, limit ?? 15, sort ?? "cpu"), Json.Compact)));
         api.MapGet("/processes", (int? limit, ProcessSampler ps) =>
             Results.Json(new { at = ps.LatestAt.ToUnixTimeMilliseconds(), cores = Environment.ProcessorCount, items = ps.Latest.Take(Math.Clamp(limit ?? 15, 1, 40)) }, Json.Compact));
         api.MapGet("/proc-icon/{name}", (string name, ProcessSampler ps, HttpContext ctx) =>
         {
-            var png = IconCache.GetOrAdd(name, n => ExtractIcon(ps.PathOf(n)));
+            if (!IconCache.TryGetValue(name, out var png))
+            {
+                if (ps.PathOf(name) is not { } path) return Results.NotFound();
+                if (IconCache.Count >= MaxIcons) IconCache.Clear();
+                IconCache[name] = png = ExtractIcon(path);
+            }
             if (png == null) return Results.NotFound();
-            ctx.Response.Headers.CacheControl = "public, max-age=86400";
+            ctx.Response.Headers.CacheControl = "private, max-age=86400";
             return Results.Bytes(png, "image/png");
         });
-        api.MapGet("/events", (long? since, long? from, long? to, string? level, int? limit, HistoryStore db) =>
-            Results.Json(db.QueryEvents(since, from, to, level, limit ?? 200), Json.Compact));
+        api.MapGet("/events", (long? since, long? before, long? from, long? to, string? level, int? limit, HistoryStore db) =>
+            Results.Json(db.QueryEvents(since, before, from, to, level, limit ?? 200), Json.Compact));
         api.MapGet("/export.csv", async (HttpContext ctx, string ids, long from, long to, HistoryStore db, Engine e, ConfigStore c) =>
         {
-            var idList = SplitIds(ids);
+            var idList = db.Known(SplitIds(ids));
+            if (idList.Count == 0) { ctx.Response.StatusCode = 400; await ctx.Response.WriteAsJsonAsync(new { error = "None of these sensors has any history." }); return; }
             var live = e.Live;
             var cfg = c.Current;
             var headers = idList.Select(id => live.Info(id) is { } s ? $"{Names.Of(cfg, s)} ({s.HardwareName}) [{s.Unit}]" : id).ToList();
+            bool network = !Local(ctx);
+            if (network) await NetworkTurn(ctx); // before the headers: "busy" is a message, not a file
             ctx.Response.ContentType = "text/csv; charset=utf-8";
             ctx.Response.Headers.ContentDisposition = $"attachment; filename=\"fanpilot-{DateTime.Now:yyyyMMdd-HHmm}.csv\"";
-            await using var w = new StreamWriter(ctx.Response.Body, new UTF8Encoding(false));
-            await db.ExportCsvAsync(w, idList, headers, from, to, cfg, ctx.RequestAborted);
-            await w.FlushAsync();
+            try
+            {
+                var w = new StreamWriter(ctx.Response.Body, new UTF8Encoding(true)); // not disposed: after an error that would send a file
+                await db.ExportCsvAsync(w, idList, headers, from, to, cfg, ctx.RequestAborted);
+                await w.FlushAsync();
+            }
+            catch when (!ctx.Response.HasStarted) { ctx.Response.Headers.ContentDisposition = default; throw; } // the message is no file
+            finally { if (network) NetworkReads.Release(); }
         });
-        api.MapGet("/db", (HistoryStore db) => Results.Json(db.Stats(), Json.Compact));
+        api.MapGet("/db", (HttpContext ctx, HistoryStore db) => Heavy(ctx, () => Results.Json(db.Stats(Local(ctx)), Json.Compact)));
         api.MapPost("/db/purge", (PurgeDto d, HistoryStore db, ConfigStore c, Journal ev) =>
         {
-            if (d.All) { db.DeleteAll(); ev.Add("warning", "history", "All history was deleted."); }
-            else db.Purge(c.Current);
-            return Results.Json(db.Stats(), Json.Compact);
+            try
+            {
+                if (d.All) { db.DeleteAll(); ev.Add("warning", "history", "All history was deleted."); }
+                else if (!db.Purge(c.Current, d.Force, quiet: false)) return Results.Json(new { held = true, now = DateTimeOffset.Now }, Json.Compact);
+                return Results.Json(db.Stats(), Json.Compact);
+            }
+            catch (InvalidOperationException ex) { return Results.Json(new { error = ex.Message }, Json.Compact, statusCode: 409); }
+            catch (Microsoft.Data.Sqlite.SqliteException ex) { return Results.Json(new { error = "The history could not be changed: " + ex.Message }, Json.Compact, statusCode: 500); }
         });
         api.MapPost("/service/restart", (IHostApplicationLifetime life, Journal ev) =>
         {
@@ -294,6 +361,11 @@ public static class Endpoints
             _ = Task.Run(async () => { await Task.Delay(400); Environment.ExitCode = 3; life.StopApplication(); });
             return Results.Ok();
         });
+    }
+
+    private static void CheckId(string? id)
+    {
+        if (string.IsNullOrWhiteSpace(id) || id.Length > 300) throw new InvalidOperationException("Choose a sensor or fan.");
     }
 
     private static List<string> SplitIds(string ids) =>
@@ -304,6 +376,14 @@ public static class Endpoints
         try { return f(); }
         catch (KeyNotFoundException ex) { return Results.NotFound(new { error = ex.Message }); }
         catch (InvalidOperationException ex) { return Results.BadRequest(new { error = ex.Message }); }
+    }
+
+    /// <summary>For changes to the settings: says so when they apply now but could not be written to disk.</summary>
+    private static IResult Guard(ConfigStore store, Func<IResult> f)
+    {
+        var result = Guard(f);
+        return store.SaveError is { } error && result is not IStatusCodeHttpResult { StatusCode: >= 400 }
+            ? Results.Json(new { error = $"The change is active, but it could not be saved and is lost when FanPilot restarts: {error}", value = (result as IValueHttpResult)?.Value }, Json.Compact, statusCode: 507) : result;
     }
 
     private static byte[]? ExtractIcon(string? path)
@@ -332,6 +412,7 @@ public static class Endpoints
 
     public static object Meta(LiveState s) => new
     {
+        t = s.Time.ToUnixTimeMilliseconds(), // pages load their history at once, before the first tick
         version = s.SensorsVersion,
         sensors = s.Sensors,
         hardware = s.Hardware,
@@ -382,6 +463,13 @@ public static class Endpoints
 
     private static async Task Live(HttpContext ctx, Engine engine, ConfigStore cfg, LiveHub hub, IHostApplicationLifetime life)
     {
+        bool network = !Local(ctx);
+        if (network && Interlocked.Increment(ref _networkStreams) > MaxNetworkStreams)
+        {
+            Interlocked.Decrement(ref _networkStreams);
+            ctx.Response.StatusCode = 503;
+            return;
+        }
         // End the stream when the client leaves or the service stops (so shutdown is not held up by open dashboards).
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted, life.ApplicationStopping);
         var ct = linked.Token;
@@ -403,7 +491,8 @@ public static class Endpoints
         try
         {
             await ctx.Response.WriteAsync("retry: 2000\n\n", ct);
-            while (!ct.IsCancellationRequested)
+            // Also ends when network access is turned off meanwhile.
+            while (!ct.IsCancellationRequested && (!network || cfg.Current.LanAccess))
             {
                 var next = hub.Next(ct);
                 var s = engine.Live;
@@ -428,6 +517,7 @@ public static class Endpoints
         }
         catch (OperationCanceledException) { /* client went away */ }
         catch (IOException) { /* client went away */ }
+        finally { if (network) Interlocked.Decrement(ref _networkStreams); }
     }
 
     // ------------------------------------------------------------------ tray summary
@@ -449,7 +539,8 @@ public static class Endpoints
             installUpdate = updates.InstallRequested,
         };
         if (!s.Ready)
-            return Results.Json(new { ready = false, status = s.Status, common }, Json.Compact);
+            return Results.Json(new { ready = false, status = s.Status, common,
+                problems = s.Status.StartsWith("Error", StringComparison.Ordinal) ? new[] { new Problem("critical", "service", "Fan control doesn't work. " + s.Status) } : [] }, Json.Compact);
 
         var ids = (cfg.TraySensors.Count > 0 ? cfg.TraySensors : SensorPicker.DefaultTray(s.Sensors, s.Values))
             .Where(s.Index.ContainsKey).ToList();
@@ -529,6 +620,7 @@ public static class Endpoints
             icon,
             groups,
             alerts = s.Alerts.Select(a => new { a.Name, a.Level, a.Message }),
+            problems = s.Problems,
             managed = s.Controls.Count(c => c.State is not ("bios" or "paused")),
             conflicts = ps.Conflicts,
             job = s.Job is { State: "running" } j
@@ -557,7 +649,7 @@ public static class Endpoints
 
     // ------------------------------------------------------------------ status
 
-    private static IResult Status(Engine e, ConfigStore c, ProcessSampler ps, AppPaths paths, ServiceInfo info, UpdateDownloader updates)
+    private static IResult Status(HttpContext ctx, Engine e, ConfigStore c, ProcessSampler ps, AppPaths paths, ServiceInfo info, UpdateDownloader updates)
     {
         var s = e.Live;
         using var proc = Process.GetCurrentProcess();
@@ -569,6 +661,7 @@ public static class Endpoints
             startedAt = e.StartedAt.ToUnixTimeMilliseconds(),
             ready = s.Ready,
             status = s.Status,
+            readOnly = !Local(ctx),
             elevated = Environment.IsPrivilegedProcess,
             asService = string.Equals(Environment.UserName, "SYSTEM", StringComparison.OrdinalIgnoreCase) || Environment.UserName.EndsWith('$'),
             pawnIO = PawnIOInstalled(),
@@ -576,10 +669,11 @@ public static class Endpoints
             controls = s.Controls.Count,
             managed = s.Controls.Count(x => x.State is not ("bios" or "paused")),
             conflicts = ps.Conflicts,
-            dataDir = paths.DataDir,
+            dataDir = Local(ctx) ? paths.DataDir : null,
             port = info.Port,
             lanAccess = info.Lan,
             configuredPort = cfg.Port,
+            portTaken = info.WantedPort,
             machine = Environment.MachineName,
             os = RuntimeInformation.OSDescription,
             runtime = RuntimeInformation.FrameworkDescription,

@@ -15,20 +15,36 @@ export function emit(evt, data) {
 async function errorText(r) {
   try { const j = await r.clone().json(); return j.error || j.title || r.statusText; } catch { return (await r.text()) || r.statusText; }
 }
+// Requests made while the page closes only arrive with keepalive.
+let leaving = false;
+addEventListener('pagehide', () => { leaving = true; document.activeElement?.blur?.(); }); // first: saves what was typed, as leaving the field does
+addEventListener('pageshow', () => { leaving = false; });
+async function request(path, options) {
+  try { return await fetch(path, options); }
+  catch (e) { throw e instanceof TypeError ? new Error('The FanPilot service doesn’t answer.') : e; } // the browser's own text is "Failed to fetch"
+}
 export const api = {
-  async get(path) {
-    const r = await fetch(path, { cache: 'no-store' });
+  async get(path, signal) {
+    const r = await request(path, { cache: 'no-store', signal });
     if (!r.ok) throw new Error(await errorText(r));
     const ct = r.headers.get('content-type') || '';
     return ct.includes('json') ? r.json() : r.text();
   },
   async send(method, path, body) {
-    const r = await fetch(path, {
-      method,
-      headers: { 'Content-Type': 'application/json', 'X-FanPilot': '1' },
-      body: body === undefined ? undefined : JSON.stringify(body),
-    });
-    if (!r.ok) throw new Error(await errorText(r));
+    let r;
+    try {
+      r = await request(path, {
+        method,
+        headers: { 'Content-Type': 'application/json', 'X-FanPilot': '1' },
+        body: body === undefined ? undefined : JSON.stringify(body),
+        keepalive: leaving,
+      });
+    } finally { cfgAgain = true; } // settings on their way to this page may be from before this change
+    if (!r.ok) {
+      const e = new Error(await errorText(r));
+      if (r.status === 507) e.active = (await r.json().catch(() => null))?.value ?? {}; // the change applies, it only isn't on the disk
+      throw e;
+    }
     const t = await r.text();
     return t ? JSON.parse(t) : null;
   },
@@ -36,6 +52,21 @@ export const api = {
   post(p, b) { return this.send('POST', p, b ?? {}); },
   del(p) { return this.send('DELETE', p); },
 };
+
+// Saves that replace a whole profile or list go out one after the other: the last one has to arrive last. When the page closes there is
+// no time to wait.
+const saves = [];
+const start = s => {
+  if (!s || s.started) return;
+  s.started = true;
+  s.send().then(s.resolve, s.reject).finally(() => { saves.splice(saves.indexOf(s), 1); start(saves[0]); });
+};
+export const inOrder = send => new Promise((resolve, reject) => {
+  const s = { send, resolve, reject };
+  saves.push(s);
+  if (leaving || saves.length === 1) start(s);
+});
+addEventListener('pagehide', () => saves.forEach(start));
 
 // ------------------------------------------------------------------ store
 export const S = {
@@ -45,17 +76,25 @@ export const S = {
   hwById: new Map(),
   picks: {},
   tick: null,
+  time: 0,             // of the last message from the service, ms
   config: null,
+  unsaved: [],         // settings on their way to the service: a config loaded meanwhile may not have them yet
+  savingProfiles: new Map(), // the same for profiles: id -> profile
   cfgVersion: -1,
   connected: false,
+  stale: false,        // connected, but no readings for a while
+  heardAt: 0,
   status: null,
+  newAlert: null,      // sensor for which the Alerts page should add a rule when it opens
   ring: null,          // { n, len, head, t: Float64Array, v: Float32Array, ns }
 };
 
-const RING = 600; // seconds of live history kept in the page
+const LIVE = 600; // seconds of live history kept in the page
+const RING = LIVE * 2 + 20; // readings: at most two a second
 
 function setMeta(m) {
   S.meta = m;
+  S.time = m.t;
   S.sensors = m.sensors;
   S.picks = m.picks || {};
   S.byId = new Map(m.sensors.map((s, i) => [s.id, { ...s, i }]));
@@ -69,6 +108,7 @@ function setMeta(m) {
 function pushRing(tick) {
   const r = S.ring;
   if (!r || tick.v.length !== r.ns) return;
+  if (r.len && r.t[(r.head - 1 + r.n) % r.n] === tick.t) return; // sent again because of a new setting
   const i = r.head;
   r.t[i] = tick.t;
   const base = i * r.ns;
@@ -81,16 +121,17 @@ function pushRing(tick) {
 const seed = new Map();
 const seeding = new Map();
 /** Pre-fills the last `seconds` of the given sensors from the history database (once per sensor). */
-export async function seedHistory(ids, seconds = RING) {
-  const need = ids.filter(id => id && !seed.has(id) && !seeding.has(id));
-  if (need.length) {
+export async function seedHistory(ids, seconds = LIVE, tries = 10) {
+  const missing = ids.filter(id => id && !seed.has(id) && !seeding.has(id));
+  while (missing.length) {
+    const need = missing.splice(0, 48); // the most one request may ask for
     const p = (async () => {
-      const to = Math.floor(Date.now() / 1000), from = to - seconds;
+      const to = Math.floor(now() / 1000), from = to - seconds;
       try {
         const r = await api.get(`/api/history?ids=${encodeURIComponent(need.join(','))}&from=${from}&to=${to}&points=${seconds}`);
         const t = r.t.map(x => x * 1000);
         for (const id of need) seed.set(id, { t, v: r.series[id]?.avg || [], step: r.step * 1000 });
-      } catch { for (const id of need) seed.set(id, { t: [], v: [], step: 1000 }); }
+      } catch { if (tries > 1) setTimeout(() => seedHistory(need, seconds, tries - 1), 10000); }
       finally { for (const id of need) seeding.delete(id); }
     })();
     for (const id of need) seeding.set(id, p);
@@ -98,12 +139,15 @@ export async function seedHistory(ids, seconds = RING) {
   await Promise.all(ids.map(id => seeding.get(id)).filter(Boolean));
 }
 
+/** The time on the PC that FanPilot runs on. The clock of a phone that shows it may be minutes off. */
+export const now = () => S.time || Date.now();
+
 /** Live series for one sensor: seeded history, then the in-page ring. { t: [], v: [], step } oldest first. */
-export function liveSeries(id, seconds = RING) {
+export function liveSeries(id, seconds = LIVE) {
   const r = S.ring, s = S.byId.get(id);
   const out = { t: [], v: [], step: 1000 };
   if (!r || !s) return out;
-  const cutoff = Date.now() - seconds * 1000;
+  const cutoff = now() - seconds * 1000;
   const first = r.len ? r.t[(r.head - r.len + r.n) % r.n] : Infinity;
   const sd = seed.get(id);
   if (sd) {
@@ -151,13 +195,16 @@ export function value(id) {
 export function minOf(id) { const s = S.byId.get(id); return s && S.tick ? S.tick.mn[s.i] : null; }
 export function maxOf(id) { const s = S.byId.get(id); return s && S.tick ? S.tick.mx[s.i] : null; }
 
-let cfgLoading = null;
+let cfgLoading = null, cfgAgain = false;
 export async function loadConfig() {
-  if (cfgLoading) return cfgLoading;
+  if (cfgLoading) { cfgAgain = true; return cfgLoading; } // the answer on its way may be older than this call
+  // With a time limit: while one is on its way no other is asked for, and a lost connection may never answer.
   cfgLoading = (async () => {
     try {
-      const r = await api.get('/api/config');
-      S.config = r.config;
+      let r;
+      do { cfgAgain = false; r = await api.get('/api/config', AbortSignal.timeout(15000)); } while (cfgAgain);
+      S.config = Object.assign(r.config, ...S.unsaved);
+      S.config.profiles = S.config.profiles.map(p => (S.savingProfiles.has(p.id) ? JSON.parse(JSON.stringify(S.savingProfiles.get(p.id))) : p));
       S.cfgVersion = r.version;
       applyTheme();
       emit('config', S.config);
@@ -166,28 +213,91 @@ export async function loadConfig() {
   return cfgLoading;
 }
 
+let sendingLists = Promise.resolve();
+/** Changes the pinned or the tray sensors. */
+export async function putLists(patch) {
+  // Also here at once, until the service has it: the next change starts from this list.
+  const { clearTrayIcon, ...local } = patch;
+  if (clearTrayIcon) local.trayIconSensor = null;
+  const before = {};
+  for (const k of Object.keys(local)) before[k] = S.config[k];
+  Object.assign(S.config, local);
+  S.unsaved.push(local);
+  const answer = sendingLists.then(() => api.put('/api/config/lists', patch)); // one after the other: the last one has to arrive last
+  sendingLists = answer.catch(() => {});
+  try { return await answer; }
+  catch (e) {
+    for (const k of Object.keys(local)) if (S.config[k] === local[k]) S.config[k] = before[k];
+    emit('config', S.config);
+    throw e;
+  } finally {
+    S.unsaved = S.unsaved.filter(p => p !== local);
+    loadConfig().catch(() => {});
+  }
+}
+
 export async function loadStatus() {
-  try { S.status = await api.get('/api/status'); emit('status', S.status); } catch { /* offline */ }
+  try {
+    const s = await api.get('/api/status');
+    if (S.status?.version && s.version !== S.status.version) { location.reload(); return S.status; } // updated: this page is the old one
+    S.status = s;
+    emit('status', s);
+  } catch { /* offline */ }
   return S.status;
 }
 
-let es = null;
+let es = null, heardAt = 0, probing = false;
 export function connect() {
   es?.close();
+  es = null;
+  if (document.hidden) return; // opened in the background: when it is looked at, see below
+  heardAt = Date.now();
+  S.cfgVersion = -1; // the service counts from 0 again after a restart
   es = new EventSource('/api/live');
   es.addEventListener('meta', e => setMeta(JSON.parse(e.data)));
   es.addEventListener('tick', e => {
     const t = JSON.parse(e.data);
+    heardAt = S.heardAt = Date.now();
+    if (S.stale) { S.stale = false; if (S.connected) emit('conn', true); }
     S.tick = t;
+    S.time = t.t;
     if (!S.connected) { S.connected = true; emit('conn', true); }
-    if (t.cfgv !== S.cfgVersion) loadConfig();
+    if (t.cfgv !== S.cfgVersion && !cfgLoading) loadConfig().catch(() => {}); // still different later: the next tick asks again
     if (t.ready) pushRing(t);
     emit('tick', t);
   });
-  es.onerror = () => {
-    if (S.connected) { S.connected = false; emit('conn', false); }
-  };
+  es.onerror = offline;
 }
+function offline() {
+  S.cfgVersion = -1;
+  if (S.connected) { S.connected = false; emit('conn', false); }
+}
+
+// The browser gives up on a stream that was refused, and doesn't notice one that went silent (a phone that slept, say).
+setInterval(async () => {
+  if (!es || probing || document.hidden) return;
+  if (es.readyState === EventSource.CLOSED) { offline(); connect(); return; }
+  // Open but silent, while the service answers: a device it reads may hang. The values on the page are old then.
+  const stale = S.connected && Date.now() - heardAt > Math.max(10000, 4 * (S.config?.pollIntervalMs || 1000));
+  if (stale !== S.stale) { S.stale = stale; emit('conn', S.connected); }
+  if (Date.now() - heardAt < 20000) return;
+  probing = true;
+  try {
+    const r = await fetch('/api/status', { cache: 'no-store', signal: AbortSignal.timeout(5000) });
+    if (r.ok && Date.now() - heardAt > 60000) connect();
+  } catch { offline(); connect(); } finally { probing = false; }
+}, 5000);
+
+// A browser allows six connections to one address: tabs nobody looks at must not use them up, and neither must pages that were left.
+// Those are kept asleep for the Back button, so no timer runs there.
+let hideTimer = 0;
+addEventListener('pagehide', () => { es?.close(); es = null; });
+addEventListener('pageshow', e => { if (e.persisted && !es) { connect(); loadStatus(); } });
+document.addEventListener('visibilitychange', () => {
+  clearTimeout(hideTimer);
+  if (document.hidden) hideTimer = setTimeout(() => { es?.close(); es = null; }, 30000);
+  else if (!es) { connect(); loadStatus(); }
+});
 
 // ------------------------------------------------------------------ units & formatting
 export const tUnit = () => (S.config?.temperatureUnit === 'F' ? 'F' : 'C');
@@ -248,7 +358,7 @@ export function fmtTime(ms, withDate = false) {
   return withDate || !today ? d.toLocaleDateString([], { month: 'short', day: 'numeric' }) + ' ' + t : t;
 }
 export function ago(ms) {
-  const s = Math.max(0, (Date.now() - ms) / 1000);
+  const s = Math.max(0, (now() - ms) / 1000);
   if (s < 60) return 'just now';
   if (s < 3600) return `${Math.floor(s / 60)} min ago`;
   if (s < 86400) return `${Math.floor(s / 3600)} h ago`;
@@ -261,6 +371,7 @@ export function axisFormatter(type) {
     if (type === 'Throughput') return bytes(v, '/s').join(' ');
     if (type === 'Fan') return v >= 10000 ? nf0.format(v / 1000) + 'K' : nf0.format(v);
     const [n, u] = parts(type, v);
+    if (type === 'Clock' || type === 'Data' || type === 'SmallData') return n + ' ' + u; // it changes along the axis
     return u === '%' ? n + '%' : n;
   };
 }
@@ -363,11 +474,11 @@ export function applyTheme() {
   root.dataset.theme = theme;
   if (ui.accent) root.style.setProperty('--accent', ui.accent);
   document.body.classList.toggle('no-anim', ui.animations === false);
-  try { localStorage.setItem('fp.theme', JSON.stringify({ theme, accent: ui.accent })); } catch { /* private mode */ }
+  browserStore.set('fp.theme', JSON.stringify({ theme, accent: ui.accent }));
   host.send('theme', { dark: theme === 'dark', bg: getComputedStyle(root).getPropertyValue('--bg').trim() });
   emit('theme', theme);
 }
-matchMedia('(prefers-color-scheme: light)').addEventListener('change', () => { if (S.config?.ui?.theme === 'system') applyTheme(); });
+matchMedia('(prefers-color-scheme: light)').addEventListener('change', () => { if (S.config?.ui?.theme === 'system') { applyTheme(); emit('config', S.config); } }); // charts have the old colours
 
 // ------------------------------------------------------------------ WebView2 host bridge
 export const host = {
@@ -387,11 +498,37 @@ if (host.available) {
 }
 
 // ------------------------------------------------------------------ misc
+/** What the browser remembers for this page. With site data blocked every access throws, and then nothing is remembered. */
+const memory = kind => ({
+  get(key) { try { return window[kind].getItem(key); } catch { return null; } },
+  set(key, text) { try { window[kind].setItem(key, text); } catch { /* blocked or full */ } },
+});
+export const browserStore = memory('localStorage'), tabStore = memory('sessionStorage');
 export function debounce(fn, ms) {
   let t;
   const d = (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); };
   d.flush = (...a) => { clearTimeout(t); fn(...a); };
   return d;
+}
+/**
+ * Takes over the data of `from`, but keeps the objects in `to` that have the same id: the fields on a page go on editing those.
+ * Replacing them would leave a field with an object that nobody saves any more.
+ */
+export function adopt(to, from) {
+  const copy = v => (v && typeof v === 'object' ? JSON.parse(JSON.stringify(v)) : v);
+  const idOf = x => x?.id ?? x?.controlId;
+  if (Array.isArray(to)) {
+    const known = new Map(to.map(x => [idOf(x), x]));
+    const next = from.map(x => (idOf(x) != null && known.has(idOf(x)) ? adopt(known.get(idOf(x)), x) : copy(x)));
+    to.splice(0, to.length, ...next);
+    return to;
+  }
+  for (const k of Object.keys(to)) if (!(k in from)) delete to[k];
+  for (const [k, v] of Object.entries(from)) {
+    if (Array.isArray(v) && Array.isArray(to[k]) && v.some(x => idOf(x) != null)) adopt(to[k], v);
+    else to[k] = copy(v);
+  }
+  return to;
 }
 export const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
 export const uid = () => Math.random().toString(36).slice(2, 12);

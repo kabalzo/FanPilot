@@ -28,6 +28,13 @@ public static class SensorPicker
         FirstByName(all.Where(s => IsCpu(s) && s.Type == "Temperature"),
             "Core (Tctl/Tdie)", "CPU Package", "Package", "Tctl", "Tdie", "Core Max", "Core Average");
 
+    /// <summary>The same for every processor: a server board can have two. The one of <see cref="CpuTemp"/> comes first.</summary>
+    public static List<string> CpuTemps(IReadOnlyList<SensorInfo> all)
+    {
+        var first = CpuTemp(all);
+        return all.Where(IsCpu).GroupBy(s => s.HardwareId).Select(g => CpuTemp(g.ToList())).OfType<string>().OrderBy(id => id == first ? 0 : 1).ToList();
+    }
+
     public static string? GpuTemp(IReadOnlyList<SensorInfo> all) =>
         FirstByName(PreferDiscrete(all).Where(s => IsGpu(s) && s.Type == "Temperature"), "GPU Core", "GPU Hot Spot", "Core");
 
@@ -46,9 +53,15 @@ public static class SensorPicker
     public static string? GpuPower(IReadOnlyList<SensorInfo> all) =>
         FirstByName(PreferDiscrete(all).Where(s => s.Type == "Power"), "GPU Package", "GPU Power", "Package");
 
-    /// <summary>NVIDIA/AMD discrete GPUs first, integrated Intel GPU last.</summary>
-    private static IEnumerable<SensorInfo> PreferDiscrete(IReadOnlyList<SensorInfo> all) =>
-        all.Where(IsGpu).OrderBy(s => s.HardwareType == "GpuIntel" ? 1 : 0);
+    /// <summary>
+    /// Graphics cards first, graphics built into the processor last. Only a card has fans of its own; without any (some laptops) an NVIDIA
+    /// one is always a card, and an Intel one hardly ever.
+    /// </summary>
+    private static IEnumerable<SensorInfo> PreferDiscrete(IReadOnlyList<SensorInfo> all)
+    {
+        var withFans = all.Where(s => IsGpu(s) && s.Type is "Fan" or "Control").Select(s => s.HardwareId).ToHashSet();
+        return all.Where(IsGpu).OrderBy(s => withFans.Contains(s.HardwareId) ? 0 : s.HardwareType switch { "GpuNvidia" => 1, "GpuAmd" => 2, _ => 3 });
+    }
 
     private static IEnumerable<SensorInfo> TotalMemory(IReadOnlyList<SensorInfo> all) =>
         all.Where(s => s.HardwareType == "Memory" && s.HardwareId == "/ram");

@@ -64,7 +64,7 @@ internal static class SelfTest
 
         if (Environment.GetEnvironmentVariable("FANPILOT_SELFTEST_NOWINDOW") == "1") { File.WriteAllLines(Path.Combine(dir, "selftest.txt"), log); return 0; }
         // 3. dashboard window off-screen, captured from WebView2 itself
-        using var ctx = new TrayContext(url, null, null, background: true);
+        using var ctx = new TrayContext(url, null, null, background: true, test: true);
         var settings = new AppSettings { X = -4000, Y = -4000, Width = 1280, Height = 820 };
         var win = new MainWindow(ctx, settings, "overview", null) { NoActivate = true, Persist = false, ShowInTaskbar = false };
         win.Bounds = new Rectangle(-4000, -4000, 1280, 820);

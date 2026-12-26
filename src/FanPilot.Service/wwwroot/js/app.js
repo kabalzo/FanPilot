@@ -1,5 +1,5 @@
-import { S, on, api, connect, loadConfig, loadStatus, host, activeProfile, keepCoolOn, dur, go } from './core.js';
-import { h, icon, clear, menu, guard, selectEl } from './ui.js';
+import { S, on, api, connect, loadConfig, loadStatus, host, activeProfile, keepCoolOn, dur, go, now, browserStore, tabStore } from './core.js';
+import { h, icon, clear, menu, guard, selectEl, closePopover, closeDialog } from './ui.js';
 import { updateInfo, runUpdate } from './update.js';
 import overview from './pages/overview.js';
 import fans from './pages/fans.js';
@@ -25,12 +25,12 @@ const banners = document.getElementById('banners');
 const pageEl = document.getElementById('page');
 let current = null;
 let currentName = null;
-const dismissed = new Set(JSON.parse(sessionStorage.getItem('fp.dismissed') || '[]'));
+const dismissed = new Set(JSON.parse(tabStore.get('fp.dismissed') || '[]'));
 
 function route() {
   const raw = location.hash.replace(/^#\/?/, '');
   const [name, query] = raw.split('?');
-  return { name: PAGES[name] ? name : 'overview', params: new URLSearchParams(query || '') };
+  return { name: Object.hasOwn(PAGES, name) ? name : 'overview', params: new URLSearchParams(query || '') };
 }
 
 // ------------------------------------------------------------------ rail
@@ -53,7 +53,7 @@ function updateRail() {
   if (foot && S.tick) {
     const managed = S.tick.controls.filter(x => !['bios', 'paused'].includes(x.state)).length;
     clear(foot).append(
-      h('div', { class: 'row' }, h('span', { class: `status-dot ${S.connected ? '' : 'off'}` }), h('b', null, S.connected ? 'Live' : 'Offline'), h('span', { class: 'faint' }, `· ${S.sensors.length} sensors`)),
+      h('div', { class: 'row' }, h('span', { class: `status-dot ${S.connected && !S.stale ? '' : 'off'}` }), h('b', null, !S.connected ? 'Offline' : S.stale ? 'No new readings' : 'Live'), h('span', { class: 'faint' }, `· ${S.sensors.length} sensors`)),
       h('div', null, 'Profile ', h('b', null, activeProfile()?.name || '—')),
       h('div', null, managed ? `${managed} fan${managed === 1 ? '' : 's'} managed` : 'All fans on BIOS control'));
   }
@@ -65,7 +65,7 @@ function buildTopbar() {
   clear(topbar);
   title = h('h1');
   updateEl = h('div', { class: 'update-slot', role: 'status' });
-  profileSel = h('span');
+  profileSel = h('span', { class: 'profile-sel' });
   coolBtn = h('button', { class: 'btn cool-btn', 'aria-label': 'Keep Cool', title: 'Let FanPilot set every fan it can control: as quiet as possible while parts stay just below moderate', onclick: () => {
     const on = !keepCoolOn();
     guard(api.post('/api/control/keep-cool', { enabled: on }), on ? 'Keep Cool on' : 'Keep Cool off');
@@ -111,14 +111,14 @@ function updateTopbar() {
   coolBtn.setAttribute('aria-pressed', String(keepCoolOn()));
   const until = S.tick?.boostUntil;
   boostBtn.classList.toggle('on', !!until);
-  boostBtn.querySelector('span').textContent = until ? `Boost · ${dur((until - Date.now()) / 1000)}` : 'Boost';
+  boostBtn.querySelector('span').textContent = until ? `Boost · ${dur(Math.max(0, (until - now()) / 1000))}` : 'Boost';
 }
 /** Newer release on GitHub. Dismissing hides it until the release after that one. */
 const UPDATE_KEY = 'fp.updateDismissed';
 function updateUpdate() {
   const u = updateInfo();
   const loading = u?.phase === 'downloading', isReady = u?.phase === 'ready';
-  const show = u && (loading || isReady || (S.config?.checkForUpdates && localStorage.getItem(UPDATE_KEY) !== u.available));
+  const show = u && (loading || isReady || (S.config?.checkForUpdates && browserStore.get(UPDATE_KEY) !== u.available));
   const v = u?.available;
   const key = show ? `${v}|${u.phase}|${u.percent}` : '';
   if ((updateEl.dataset.v || '') === key) return;
@@ -135,7 +135,7 @@ function updateUpdate() {
   updateEl.append(h('div', { class: 'update-bar' }, icon('download', 16),
     h('span', { class: 'txt', title: `FanPilot ${v} is available. You have ${S.status.version}.` }, h('b', null, `FanPilot ${v}`), isReady ? ' is ready to install' : ' is available'),
     h('button', { class: 'btn primary sm', title: isReady ? 'Start setup' : 'Download the update and start setup', onclick: runUpdate }, isReady ? 'Install' : 'Update'),
-    isReady ? null : h('button', { class: 'btn ghost sm icon', title: 'Dismiss', 'aria-label': 'Dismiss', onclick: () => { localStorage.setItem(UPDATE_KEY, v); updateUpdate(); } }, icon('x', 14))));
+    isReady ? null : h('button', { class: 'btn ghost sm icon', title: 'Dismiss', 'aria-label': 'Dismiss', onclick: () => { browserStore.set(UPDATE_KEY, v); updateUpdate(); } }, icon('x', 14))));
 }
 function boostMenu(anchor) {
   const active = !!S.tick?.boostUntil;
@@ -182,7 +182,7 @@ function layoutMenu(anchor) {
 // ------------------------------------------------------------------ banners
 function banner(kind, ic, content, actions = [], key) {
   return h('div', { class: `banner ${kind}` }, icon(ic, 20), h('div', { class: 'grow' }, content), ...actions,
-    key ? h('button', { class: 'btn ghost sm icon', title: 'Dismiss', onclick: () => { dismissed.add(key); sessionStorage.setItem('fp.dismissed', JSON.stringify([...dismissed])); updateBanners(); } }, icon('x', 14)) : null);
+    key ? h('button', { class: 'btn ghost sm icon', title: 'Dismiss', onclick: () => { dismissed.add(key); tabStore.set('fp.dismissed', JSON.stringify([...dismissed])); updateBanners(); } }, icon('x', 14)) : null);
 }
 let lastBannerKey = '';
 function updateBanners() {
@@ -192,6 +192,8 @@ function updateBanners() {
     list.push(banner('crit', 'alert', [h('b', null, 'Service not reachable. '), 'Reconnecting… If it does not come back, start the FanPilot service.'],
       host.available ? [h('button', { class: 'btn sm', onclick: () => host.send('startService') }, 'Start service')] : []));
   }
+  if (S.connected && S.stale) list.push(banner('warn', 'alert', [h('b', null, 'No new readings. '), `The values shown are from ${new Date(S.heardAt).toLocaleTimeString()}. FanPilot may be waiting for a device that doesn't answer.`]));
+  if (S.connected && t && !t.ready && !current?.pending) list.push(banner(/^Error/.test(t.status) ? 'crit' : 'info', 'info', [h('b', null, 'No readings right now. '), t.status]));
   if (t?.safety?.active) list.push(banner('crit', 'shield', [h('b', null, 'Safety override. '), t.safety.reason + ' — managed fans are at 100%.']));
   for (const a of t?.alerts || []) list.push(banner(a.level === 'critical' ? 'crit' : 'warn', 'temp', [h('b', null, a.name + ': '), a.message]));
   if (t?.job?.state === 'running') {
@@ -202,7 +204,7 @@ function updateBanners() {
   }
   if (t?.boostUntil) list.push(banner('warn', 'wind', [h('b', null, 'Boost. '), `All fans at 100% until ${new Date(t.boostUntil).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}.`],
     [h('button', { class: 'btn sm', onclick: () => guard(api.post('/api/boost', { minutes: 0 }), 'Boost off') }, 'Stop')]));
-  if (S.config && !S.config.controlEnabled) list.push(banner('info', 'pause', [h('b', null, 'Fan control paused. '), 'Every fan is on BIOS control.'],
+  if (S.config && !S.config.controlEnabled) list.push(banner('info', 'pause', [h('b', null, 'Fan control paused. '), t?.boostUntil ? 'Fans return to BIOS control when Boost ends.' : 'Every fan is on BIOS control.'],
     [h('button', { class: 'btn sm', onclick: () => guard(api.post('/api/control/enabled', { enabled: true }), 'Fan control resumed') }, 'Resume')]));
   const managed = t?.controls?.some(c => !['bios', 'paused'].includes(c.state));
   if (st?.conflicts?.length && managed && S.config?.warnOtherFanApps && !dismissed.has('conflict')) {
@@ -210,11 +212,19 @@ function updateBanners() {
       `If two apps write to the same fan they fight over it. ${keepCoolOn() ? 'Leave shared fans out of Keep Cool (⋯ on the fan)' : 'Keep shared fans on BIOS mode here'}, or close the other app. `,
       h('span', { class: 'hint' }, 'You can turn this warning off in ', h('a', { href: '#/settings?show=fan-apps' }, 'Settings'), '.')], [], 'conflict'));
   }
+  if (st?.readOnly && !dismissed.has('readonly')) list.push(banner('info', 'info', [h('b', null, 'View only. '), 'Fans and settings can only be changed on the PC that FanPilot runs on.'], [], 'readonly'));
   if (st && !st.elevated && !dismissed.has('elev')) list.push(banner('warn', 'shield', [h('b', null, 'Limited access. '), 'The service is not running as administrator, so motherboard sensors and fan control are unavailable. Install it with FanPilot-Setup.exe.'], [], 'elev'));
-  if (st && st.elevated && !st.pawnIO && !dismissed.has('pawn')) list.push(banner('warn', 'info', [h('b', null, 'PawnIO driver not found. '), 'Motherboard (Super I/O) sensors and fan headers need it. Run FanPilot-Setup.exe or install PawnIO from pawnio.eu.'], [], 'pawn'));
+  if (st && st.elevated && !st.pawnIO && !dismissed.has('pawn')) list.push(banner('warn', 'info', [h('b', null, 'PawnIO driver not found. '), 'The CPU temperature, motherboard sensors and fan headers need it. Run FanPilot-Setup.exe or install PawnIO from pawnio.eu.'], [], 'pawn'));
 
-  const key = list.map(b => b.textContent).join('|');
-  if (key === lastBannerKey) return;
+  // Values change every second. Only their text is replaced then, so that a click on a button is never lost.
+  const key = list.map(b => b.className + b.querySelector('svg').innerHTML + [...b.querySelectorAll('button')].map(x => x.textContent || x.title).join()).join('|');
+  if (key === lastBannerKey) {
+    list.forEach((b, i) => {
+      const was = banners.children[i].querySelector('.grow'), now = b.querySelector('.grow');
+      if (was.textContent !== now.textContent) was.replaceWith(now);
+    });
+    return;
+  }
   lastBannerKey = key;
   clear(banners).append(...list);
 }
@@ -223,15 +233,18 @@ function updateBanners() {
 function mountPage() {
   const { name, params } = route();
   if (current && currentName === name && current.params?.(params)) return; // page handles param change in place
+  closePopover();
+  closeDialog();
   current?.unmount?.();
   currentName = name;
   current = PAGES[name];
+  document.documentElement.classList.remove('compact-boot'); // only for the first paint
   document.body.classList.toggle('compact', name === 'compact');
   clear(pageEl);
   pageEl.scrollTop = 0;
   const inner = h('div', { class: 'page-inner' });
   pageEl.append(inner);
-  if (!S.config || !S.meta || !S.tick?.ready) {
+  if (!ready()) {
     inner.append(h('div', { class: 'card empty', style: { marginTop: '10vh' } }, icon('fan', 36, 'spin-slow'), h('b', null, 'Connecting to FanPilot…'), h('div', { id: 'bootStatus' }, S.tick?.status || 'Waiting for the service')));
     current = { title: PAGES[name].title, pending: true };
   } else {
@@ -241,7 +254,8 @@ function mountPage() {
   updateRail();
 }
 
-function ready() { return S.config && S.meta && S.tick?.ready; }
+/** Settings and the event log work without readings: when a device can't be opened, that is where to turn it off and to see why. */
+function ready() { return S.config && S.meta && (S.tick?.ready || (S.tick && ['settings', 'alerts'].includes(currentName))); }
 
 on('tick', t => {
   if (current?.pending) {
@@ -269,11 +283,17 @@ on('status', () => { updateBanners(); updateUpdate(); updateRail(); });
 on('update', updateUpdate);
 on('host', () => current?.host?.());
 
-addEventListener('hashchange', mountPage);
+addEventListener('hashchange', () => {
+  document.activeElement?.blur?.(); // saves what was typed, as a click elsewhere does
+  mountPage();
+});
+// Escape closes one thing at a time. Dialogs and menus are gone by the time the handler below runs, so look first.
+let overlay = false;
+addEventListener('keydown', () => { overlay = !!document.querySelector('.dialog,.popover'); }, true);
 addEventListener('keydown', e => {
   if (e.key === 'F11') { e.preventDefault(); layout('full'); }
-  else if (e.key === 'Escape' && host.available && host.layout === 'full') layout('restore');
-  else if (e.altKey && /^[1-6]$/.test(e.key)) { e.preventDefault(); go(NAV[+e.key - 1][0]); }
+  else if (e.key === 'Escape' && !overlay && host.available && host.layout === 'full') layout('restore');
+  else if (e.altKey && /^Digit[1-6]$/.test(e.code) && !document.querySelector('.dialog')) { e.preventDefault(); go(NAV[+e.code[5] - 1][0]); } // not the number pad: Alt+0176 types a °
 });
 
 // ------------------------------------------------------------------ boot

@@ -60,6 +60,7 @@ public static partial class TempBands
         foreach (var (key, r) in ranges)
         {
             if (!ByKey.TryGetValue(key, out var b)) throw new InvalidOperationException($"Unknown temperature band '{key}'.");
+            if (r == null || !double.IsFinite(r.Moderate) || !double.IsFinite(r.Hot)) throw new InvalidOperationException($"{b.Name}: enter two temperatures.");
             if (r.Moderate < MinC || r.Hot > MaxC) throw new InvalidOperationException($"{b.Name}: use temperatures between {MinC} and {MaxC} °C.");
             if (r.Hot < r.Moderate + 1) throw new InvalidOperationException($"{b.Name}: hot must start at least 1 °C above moderate.");
         }
@@ -71,7 +72,7 @@ public static partial class TempBands
         var result = new Dictionary<string, TempRange>();
         foreach (var (key, r) in ranges ?? [])
         {
-            if (r == null || !ByKey.TryGetValue(key, out var b)) continue;
+            if (r == null || !double.IsFinite(r.Moderate) || !double.IsFinite(r.Hot) || !ByKey.TryGetValue(key, out var b)) continue;
             double m = Math.Round(Math.Clamp(r.Moderate, MinC, MaxC - 1), 1);
             double h = Math.Round(Math.Clamp(r.Hot, m + 1, MaxC), 1);
             if (m != b.Moderate || h != b.Hot) result[key] = new TempRange { Moderate = m, Hot = h };

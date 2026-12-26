@@ -1,5 +1,5 @@
-import { S, api, value, minOf, maxOf, fmt, severity, sensorName, isHidden, unitGroup, liveSeries, seedHistory, go, debounce } from '../core.js';
-import { h, icon, clear, hwIcon, menu, toggle, promptDialog, guard, toast, paintTemp } from '../ui.js';
+import { S, api, putLists, value, minOf, maxOf, fmt, severity, sensorName, isHidden, unitGroup, liveSeries, seedHistory, go, debounce, browserStore } from '../core.js';
+import { h, icon, clear, hwIcon, menu, toggle, promptDialog, guard, toast, paintTemp, afterPress } from '../ui.js';
 import { sparkline } from '../charts.js';
 
 const TYPE_CHIPS = [
@@ -9,9 +9,9 @@ const TYPE_CHIPS = [
 const MAIN_TYPES = new Set(TYPE_CHIPS.map(t => t[0]));
 const TYPE_ORDER = ['Temperature', 'Fan', 'Control', 'Load', 'Power', 'Clock', 'Voltage', 'Current', 'Data', 'SmallData', 'Throughput', 'Level', 'Factor', 'Frequency', 'Flow', 'Energy', 'Noise', 'TimeSpan', 'Timing', 'Humidity'];
 
-let root, listEl, q = '', type = localStorage.getItem('fp.s.type') || 'all', showHidden = false;
+let root, listEl, q = '', type = browserStore.get('fp.s.type') || 'all', showHidden = false;
 let rows = new Map(), visible = new Set(), io = null;
-const collapsed = new Set(JSON.parse(localStorage.getItem('fp.s.collapsed') || '[]'));
+const collapsed = new Set(JSON.parse(browserStore.get('fp.s.collapsed') || '[]'));
 const pendingSeed = new Set();
 const flushSeed = debounce(() => { const ids = [...pendingSeed]; pendingSeed.clear(); seedHistory(ids, 600).then(() => ids.forEach(drawSpark)); }, 250);
 
@@ -28,7 +28,7 @@ function matches(s) {
   return `${sensorName(s.id)} ${s.name} ${s.hardwareName} ${s.type} ${unitGroup(s.type)}`.toLowerCase().includes(q);
 }
 
-async function setLists(patch, msg) { await guard(api.put('/api/config/lists', patch), msg); }
+const setLists = (patch, msg) => guard(putLists(patch), msg);
 
 function rowMenu(anchor, s) {
   const pinned = S.config.dashboardSensors.includes(s.id);
@@ -42,20 +42,22 @@ function rowMenu(anchor, s) {
     } },
     { label: pinned ? 'Unpin from Overview' : 'Pin to Overview', icon: 'pin', checked: pinned, onClick: () => togglePin(s) },
     { label: 'Show in tray flyout', icon: 'window', checked: inTray, onClick: () => {
+      if (!inTray && trayList().length >= 16) return toast('The tray panel holds up to 16 sensors. Remove another one first.', 'info');
       const list = inTray ? trayList().filter(x => x !== s.id) : [...trayList(), s.id];
-      setLists({ traySensors: list }, inTray ? 'Removed from tray' : 'Added to tray');
+      setLists({ traySensors: list }, !inTray ? 'Added to tray' : list.length ? 'Removed from tray' : 'The tray panel chooses its sensors itself again');
     } },
     { label: 'Use as tray icon', icon: 'bolt', checked: isIcon, onClick: () => setLists(isIcon ? { clearTrayIcon: true } : { trayIconSensor: s.id }, 'Tray icon updated') },
     '-',
     { label: 'History', icon: 'history', onClick: () => go('history', { ids: s.id, range: '6h' }) },
-    { label: 'Add alert…', icon: 'bell', onClick: () => go('alerts', { new: s.id }) },
+    { label: 'Add alert…', icon: 'bell', onClick: () => { S.newAlert = s.id; go('alerts'); } },
     '-',
     { label: isHidden(s.id) ? 'Unhide' : 'Hide', icon: isHidden(s.id) ? 'eye' : 'eyeOff', onClick: () => guard(api.put('/api/config/sensor', { id: s.id, hidden: !isHidden(s.id) }), isHidden(s.id) ? 'Sensor visible again' : 'Hidden — show it again with “Show hidden”') },
   ], { align: 'right' });
 }
 function togglePin(s) {
-  const list = S.config.dashboardSensors;
+  let list = S.config.dashboardSensors;
   const pinned = list.includes(s.id);
+  if (!pinned && list.length >= 16) list = list.filter(id => S.byId.has(id)); // the ones of devices that are gone make room
   if (!pinned && list.length >= 16) { toast('Up to 16 pinned sensors', 'info'); return; }
   setLists({ dashboardSensors: pinned ? list.filter(x => x !== s.id) : [...list, s.id] }, pinned ? 'Unpinned' : 'Pinned to Overview');
 }
@@ -126,7 +128,7 @@ function render() {
       tbody.append(h('tr', { class: 'group-row' }, h('td', { colspan: 6 }, unitGroup(t))));
       for (const s of groups.get(t)) tbody.append(sensorRow(s));
     }
-    const det = h('details', { class: 'card hw-card', open: !collapsed.has(hw.id) || !!q },
+    const det = h('details', { class: 'card hw-card', 'data-hw': hw.id, open: !collapsed.has(hw.id) || !!q },
       h('summary', null,
         h('span', { class: 'hw-icon' }, icon(hwIcon(hw.type), 18)),
         h('div', null, h('b', null, hw.name), h('div', { class: 'sub faint small' }, `${hw.type.replace(/([a-z])([A-Z])/g, '$1 $2')} · ${list.length} sensor${list.length === 1 ? '' : 's'}`)),
@@ -137,13 +139,24 @@ function render() {
     det.addEventListener('toggle', () => {
       if (q) return;
       det.open ? collapsed.delete(hw.id) : collapsed.add(hw.id);
-      localStorage.setItem('fp.s.collapsed', JSON.stringify([...collapsed]));
+      browserStore.set('fp.s.collapsed', JSON.stringify([...collapsed]));
     });
     listEl.append(det);
   }
   if (!total) listEl.append(h('div', { class: 'card empty' }, icon('search', 28), 'No sensors match'));
   countEl.textContent = `${total} of ${S.sensors.length} sensors`;
   rows.forEach(updateRow);
+}
+
+/** Draws the list again, with the same part of it in view and the keyboard on the same button. */
+function redraw() {
+  if (!listEl?.isConnected) return; // another page by now
+  const page = document.getElementById('page'), y = page.scrollTop, was = listEl.contains(document.activeElement) ? document.activeElement : null;
+  const row = was?.closest('tr[data-id]'), card = was?.closest('details'), at = row ? [...row.querySelectorAll('button')].indexOf(was) : -1;
+  render();
+  if (page.scrollTop !== y) page.scrollTo({ top: y, behavior: 'instant' });
+  if (row) rows.get(row.dataset.id)?.tr.querySelectorAll('button')[at]?.focus({ preventScroll: true });
+  else if (card) [...listEl.querySelectorAll('details')].find(d => d.dataset.hw === card.dataset.hw)?.querySelector('summary').focus({ preventScroll: true });
 }
 
 let countEl, chipsEl;
@@ -154,7 +167,7 @@ function build() {
   chipsEl = h('div', { class: 'row wrap' });
   const drawChips = () => {
     clear(chipsEl);
-    for (const [v, label] of TYPE_CHIPS) chipsEl.append(h('button', { class: `chip${type === v ? ' on' : ''}`, onclick: () => { type = v; localStorage.setItem('fp.s.type', v); drawChips(); render(); } }, label));
+    for (const [v, label] of TYPE_CHIPS) chipsEl.append(h('button', { class: `chip${type === v ? ' on' : ''}`, onclick: () => { type = v; browserStore.set('fp.s.type', v); drawChips(); render(); } }, label));
   };
   drawChips();
   countEl = h('span', { class: 'faint small' });
@@ -180,6 +193,6 @@ export default {
   mount(el) { root = el; build(); },
   unmount() { io?.disconnect(); io = null; },
   tick() { visible.forEach(id => { const r = rows.get(id); if (r) { updateRow(r); drawSpark(id); } }); },
-  config() { const y = document.getElementById('page').scrollTop; render(); document.getElementById('page').scrollTop = y; },
-  meta() { build(); },
+  config() { afterPress(redraw); },
+  meta() { afterPress(redraw); }, // also after every new connection: the search field stays
 };

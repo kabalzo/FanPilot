@@ -38,8 +38,11 @@ public sealed class ProcessSampler(ConfigStore config, HistoryStore db, ILogger<
     private readonly ConcurrentDictionary<string, string?> _paths = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, string?> _descriptions = new(StringComparer.OrdinalIgnoreCase);
     private GpuProcessUsage? _gpu;
-    private bool _gpuFailed;
-    private DateTime _prevTime;
+    private long _gpuRetryAt;
+    private bool _gpuReported;
+    /// <summary>Programs whose description and path are in the history database.</summary>
+    private readonly ConcurrentDictionary<string, bool> _described = new(StringComparer.OrdinalIgnoreCase);
+    private long _prevTime;
     private long _minuteBucket = -1;
     private int _samplesInMinute;
 
@@ -48,11 +51,42 @@ public sealed class ProcessSampler(ConfigStore config, HistoryStore db, ILogger<
     public DateTimeOffset LatestAt { get; private set; }
 
     public string? PathOf(string name) =>
-        _paths.TryGetValue(name, out var p) && p != null ? p : db.GetProcessPath(name);
+        (_paths.TryGetValue(name, out var p) && p != null ? p : db.GetProcessPath(name)) is { } path ? LocalPath(path) : null;
+
+    /// <summary>
+    /// The path with all links followed, or null when it leads to another computer: opening a file there would sign in with this PC's account.
+    /// Looking at a link itself doesn't open what it points to.
+    /// </summary>
+    internal static string? LocalPath(string path, int links = 0)
+    {
+        try
+        {
+            path = Path.GetFullPath(path);
+            if (!IsLocal(path) || links > 8) return null;
+            var parts = path[3..].Split('\\', StringSplitOptions.RemoveEmptyEntries);
+            var at = path[..3];
+            for (int i = 0; i < parts.Length; i++)
+            {
+                var parent = at;
+                at = Path.Combine(at, parts[i]);
+                if (new FileInfo(at).LinkTarget is { } target)
+                    return LocalPath(Path.Combine([Path.GetFullPath(target, parent), .. parts[(i + 1)..]]), links + 1);
+            }
+            return path;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { return null; }
+    }
+
+    private static bool IsLocal(string path)
+    {
+        try { return path.Length > 3 && char.IsAsciiLetter(path[0]) && path[1] == ':' && path[2] == '\\' && new DriveInfo(path[..3]).DriveType is not (DriveType.Network or DriveType.NoRootDirectory); }
+        catch { return false; }
+    }
 
     protected override async Task ExecuteAsync(CancellationToken ct)
     {
         await Task.Yield();
+        db.NamesCleared += _described.Clear;
         while (!ct.IsCancellationRequested)
         {
             try { Sample(); }
@@ -66,18 +100,21 @@ public sealed class ProcessSampler(ConfigStore config, HistoryStore db, ILogger<
     private void Sample()
     {
         var cfg = config.Current;
-        var now = DateTime.UtcNow;
-        double wall = _prevTime == default ? 0 : (now - _prevTime).TotalSeconds;
+        long now = Stopwatch.GetTimestamp(); // not the clock: that can be set back
+        double wall = _prevTime == 0 ? 0 : Stopwatch.GetElapsedTime(_prevTime, now).TotalSeconds;
         int cores = Environment.ProcessorCount;
 
         Dictionary<int, double>? gpu = null;
-        if (cfg.TrackGpuPerProcess && !_gpuFailed)
+        if (cfg.TrackGpuPerProcess && Environment.TickCount64 >= _gpuRetryAt)
         {
-            try { gpu = (_gpu ??= new GpuProcessUsage()).Sample(); }
+            try { gpu = (_gpu ??= new GpuProcessUsage()).Sample(); _gpuReported = false; }
             catch (Exception ex)
             {
-                _gpuFailed = true;
-                log.LogInformation("Per-process GPU usage unavailable: {Msg}", ex.Message);
+                // For example while the graphics driver restarts.
+                _gpu = null;
+                _gpuRetryAt = Environment.TickCount64 + 300_000;
+                if (!_gpuReported) log.LogInformation("Per-process GPU usage unavailable: {Msg}", ex.Message);
+                _gpuReported = true;
             }
         }
 
@@ -110,17 +147,17 @@ public sealed class ProcessSampler(ConfigStore config, HistoryStore db, ILogger<
                 var cur = byName.GetValueOrDefault(name);
                 byName[name] = (cur.Cpu + cpu, cur.Mem + mem, Math.Min(100, cur.Gpu + g), cur.N + 1);
 
-                if (!_paths.ContainsKey(name))
+                if (_paths.GetValueOrDefault(name) == null) // also again: the program may have ended just then
                 {
                     var path = SafePath(pid);
                     _paths[name] = path;
-                    if (path != null)
+                    // With links followed, as for the icons: a user can swap a folder of a running program for a link to another one.
+                    if (path != null && LocalPath(path) is { } real)
                     {
                         string? desc = null;
-                        try { desc = FileVersionInfo.GetVersionInfo(path).FileDescription?.Trim(); } catch { }
+                        try { desc = FileVersionInfo.GetVersionInfo(real).FileDescription?.Trim(); } catch { }
                         if (string.IsNullOrWhiteSpace(desc) || string.Equals(desc, name, StringComparison.OrdinalIgnoreCase)) desc = null;
                         _descriptions[name] = desc;
-                        db.SetProcessInfo(name, desc, path);
                     }
                 }
             }
@@ -128,6 +165,14 @@ public sealed class ProcessSampler(ConfigStore config, HistoryStore db, ILogger<
 
         _prev.Clear();
         foreach (var kv in seen) _prev[kv.Key] = kv.Value;
+        // Installers and build tools use a new name each time.
+        if (_paths.Count > 2000)
+            foreach (var old in _paths.Keys.Where(n => !byName.ContainsKey(n) && !_minute.ContainsKey(n)).ToList())
+            {
+                _paths.TryRemove(old, out _);
+                _descriptions.TryRemove(old, out _);
+                _described.TryRemove(old, out _);
+            }
         bool firstSample = wall <= 0;
         _prevTime = now;
 
@@ -177,6 +222,9 @@ public sealed class ProcessSampler(ConfigStore config, HistoryStore db, ILogger<
             .DistinctBy(r => r.Name, StringComparer.OrdinalIgnoreCase)
             .ToList();
         db.WriteProcesses(_minuteBucket, keep);
+        // Only for programs that are in the history, so that names disappear together with their samples.
+        foreach (var r in keep)
+            if (_paths.GetValueOrDefault(r.Name) is { } path && _described.TryAdd(r.Name, true)) db.SetProcessInfo(r.Name, _descriptions.GetValueOrDefault(r.Name), path);
         _minute.Clear();
         _samplesInMinute = 0;
     }

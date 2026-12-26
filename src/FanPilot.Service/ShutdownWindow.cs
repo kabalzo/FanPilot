@@ -109,8 +109,10 @@ internal static class ShutdownWindow
         switch (msg)
         {
             case WM_CLOSE:
-            case WM_ENDSESSION:
                 Fire();
+                return IntPtr.Zero;
+            case WM_ENDSESSION:
+                if (w != IntPtr.Zero) Fire(); // zero: the shutdown was cancelled
                 return IntPtr.Zero;
             case WM_QUERYENDSESSION:
                 return 1;

@@ -29,7 +29,56 @@ function append(el, children) {
   }
 }
 export const frag = (...c) => { const f = document.createDocumentFragment(); append(f, c); return f; };
-export function clear(el) { while (el.firstChild) el.firstChild.remove(); return el; }
+let clearing = 0;
+export function clear(el) {
+  clearing++;
+  try { while (el.firstChild) el.firstChild.remove(); } finally { clearing--; }
+  return el;
+}
+// Browsers report a "change" of the field being typed in when it is taken off the page. What is half typed must not be saved.
+addEventListener('change', e => { if (clearing) e.stopImmediatePropagation(); }, true);
+
+// The wheel would change the number field that has the keyboard, and it would be saved later without anyone noticing. It scrolls the page instead.
+addEventListener('wheel', e => { if (e.target.type === 'number' && e.target === document.activeElement) e.target.blur(); }, { capture: true, passive: true });
+
+// A control that is replaced between pressing and letting go loses the click, and an open list closes. Redraws wait for that.
+let pressed = false, openList = null;
+const waiting = new Set();
+const settle = () => setTimeout(() => {
+  if (pressed || openList?.isConnected) return;
+  const all = [...waiting];
+  waiting.clear();
+  all.forEach(f => f());
+});
+addEventListener('pointerdown', e => { pressed = true; openList = e.target.closest?.('select') || null; }, true);
+for (const t of ['pointerup', 'pointercancel', 'blur']) addEventListener(t, e => { if (t === 'blur' && e.target !== window) return; pressed = false; settle(); }, true);
+for (const t of ['change', 'focusout']) addEventListener(t, e => { if (e.target === openList) { openList = null; settle(); } }, true);
+// Escape closes a list without a "change", and it keeps the keyboard.
+for (const t of ['keydown', 'keyup']) addEventListener(t, e => { if (e.key === 'Escape' && openList) { openList = null; settle(); } }, true);
+/** Runs now, or as soon as nothing is being clicked. Pass the same function each time: it then runs once. */
+export function afterPress(redraw) {
+  if (pressed || openList?.isConnected) waiting.add(redraw);
+  else redraw();
+}
+/** What tells a control from all others on its page. */
+const keyOf = el => JSON.stringify([el.tagName, el.type, el.closest('.card')?.querySelector('h2')?.textContent, el.closest('.ctl')?.querySelector('.ctl-name')?.textContent, el.closest('.set-row')?.querySelector('.t')?.textContent,
+  el.closest('.field')?.querySelector('label')?.textContent, el.closest('.switch')?.textContent, el.closest('[title]')?.title, el.matches('button,a,summary') ? el.textContent : null]);
+/**
+ * Draws a part of the page again and gives the keyboard back to the control that had it. By name, not by position: some controls come and go,
+ * or only appear when the service has answered.
+ */
+export function keepFocus(part, redraw) {
+  const same = key => [...part.querySelectorAll('button,input,select,a,summary,canvas[tabindex]')].filter(el => keyOf(el) === key);
+  const was = part.contains(document.activeElement) ? document.activeElement : null, key = was && keyOf(was), at = was ? same(key).indexOf(was) : -1;
+  const page = document.getElementById('page'), y = page?.scrollTop; // while the page is empty it can't stay scrolled
+  redraw();
+  if (page && page.scrollTop !== y) page.scrollTo({ top: y, behavior: 'instant' }); // otherwise it would stop a scroll that is under way
+  if (was && !was.isConnected) same(key)[at]?.focus({ preventScroll: true });
+}
+/** A list in here is open, or was and has the keyboard. */
+export const listOpenIn = el => !!el && !!openList?.isConnected && el.contains(openList);
+/** Somebody is typing in here. */
+export const typingIn = el => !!el && el.contains(document.activeElement) && document.activeElement.matches('input:not([type=range],[type=checkbox])');
 
 // ------------------------------------------------------------------ icons (24px grid, stroke)
 const P = {
@@ -129,17 +178,34 @@ export async function guard(promise, okMsg) {
 }
 
 // ------------------------------------------------------------------ dialogs
+let openDialog = null;
+/** Cancels a dialog, for example because the page it belongs to was left. */
+export function closeDialog() { openDialog?.(null); }
 function dialog(build) {
   return new Promise(resolve => {
     const back = h('div', { class: 'dialog-back' });
-    const close = v => { back.remove(); document.removeEventListener('keydown', key); resolve(v); };
-    const key = e => { if (e.key === 'Escape') close(null); };
+    const before = document.activeElement;
+    const close = v => { if (openDialog === close) openDialog = null; back.remove(); document.removeEventListener('keydown', key); if (before?.isConnected) before.focus({ preventScroll: true }); resolve(v); };
+    const key = e => {
+      if (e.key === 'Escape') { close(null); return; }
+      if (e.key !== 'Tab') return;
+      // Tab stays inside the dialog.
+      const all = [...box.querySelectorAll('button,input,select,a[href]')].filter(x => !x.disabled);
+      const at = all.indexOf(document.activeElement), next = e.shiftKey ? at - 1 : at + 1;
+      if (at < 0 || next < 0 || next >= all.length) { e.preventDefault(); all.at(e.shiftKey ? -1 : 0)?.focus(); }
+    };
     const box = build(close);
+    box.setAttribute('aria-modal', 'true');
+    box.setAttribute('aria-label', box.querySelector('h3')?.textContent || '');
     back.append(box);
     back.addEventListener('mousedown', e => { if (e.target === back) close(null); });
     document.addEventListener('keydown', key);
     document.body.append(back);
-    (box.querySelector('input,select') || box.querySelector('.btn.primary'))?.focus();
+    openDialog = close;
+    // Enter must not delete anything by accident, so dangerous dialogs start on Cancel.
+    const first = box.querySelector('input,select') || box.querySelector('.btn.primary') || box.querySelector('.actions .btn');
+    first?.focus();
+    first?.select?.(); // a suggested name: typing replaces it
   });
 }
 export function confirmDialog({ title, message, confirm = 'OK', danger = false }) {
@@ -154,7 +220,7 @@ export function confirmDialog({ title, message, confirm = 'OK', danger = false }
 export function promptDialog({ title, label, value = '', confirm = 'Save', placeholder = '' }) {
   return dialog(close => {
     const input = h('input', { class: 'input', value, placeholder, style: { width: '100%' } });
-    input.addEventListener('keydown', e => { if (e.key === 'Enter') close(input.value); });
+    input.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); close(input.value); } }); // or the same key press would click the button that gets the focus back
     return h('div', { class: 'dialog', role: 'dialog' },
       h('h3', null, title),
       h('div', { class: 'field' }, label && h('label', null, label), input),
@@ -184,18 +250,22 @@ export function popover(anchor, content, { align = 'left', onClose } = {}) {
   place();
   const away = e => { if (!pop.contains(e.target) && !anchor.contains(e.target)) close(); };
   const key = e => { if (e.key === 'Escape') close(); };
+  const width = innerWidth;
+  const resized = () => { if (innerWidth !== width) close(); else place(); }; // only the height: the keyboard of a phone
   const close = () => {
+    const inside = pop.contains(document.activeElement);
     pop.remove();
+    if (inside && anchor.isConnected) anchor.focus({ preventScroll: true });
     document.removeEventListener('mousedown', away, true);
     document.removeEventListener('keydown', key);
-    removeEventListener('resize', close);
+    removeEventListener('resize', resized);
     if (openPop === close) openPop = null;
     onClose?.();
   };
   setTimeout(() => {
     document.addEventListener('mousedown', away, true);
     document.addEventListener('keydown', key);
-    addEventListener('resize', close);
+    addEventListener('resize', resized);
   });
   openPop = close;
   return { el: pop, close, place };
@@ -207,11 +277,21 @@ export function menu(anchor, items, opts) {
     if (it === '-') return h('div', { class: 'menu-sep' });
     if (it.title) return h('div', { class: 'menu-title' }, it.title);
     return h('button', {
+      role: it.checked == null ? 'menuitem' : 'menuitemcheckbox', 'aria-checked': it.checked == null ? null : String(!!it.checked),
       class: `menu-item${it.danger ? ' danger' : ''}`, disabled: it.disabled,
       onclick: () => { p.close(); it.onClick?.(); },
     }, it.icon ? icon(it.icon, 16) : null, h('span', { class: 'grow' }, it.label), it.checked ? icon('check', 16, 'chk') : null);
   });
-  p = popover(anchor, h('div', { role: 'menu' }, list), opts);
+  const box = h('div', { role: 'menu' }, list);
+  box.addEventListener('keydown', e => {
+    const all = [...box.querySelectorAll('button:not(:disabled)')], at = all.indexOf(document.activeElement);
+    const to = { ArrowDown: (at + 1) % all.length, ArrowUp: (at - 1 + all.length) % all.length, Home: 0, End: all.length - 1 }[e.key];
+    if (to == null) return;
+    e.preventDefault();
+    all[to]?.focus();
+  });
+  p = popover(anchor, box, opts);
+  box.querySelector('button:not(:disabled)')?.focus({ preventScroll: true });
   return p;
 }
 
@@ -223,7 +303,13 @@ export function seg(options, current, onChange, cls = '') {
     for (const o of options) {
       el.append(h('button', {
         class: o.value === cur ? 'on' : '', role: 'tab', 'aria-selected': String(o.value === cur), title: o.title,
-        onclick: () => { if (o.value !== cur) { render(o.value); onChange(o.value); } },
+        onclick: () => {
+          if (o.value === cur) return;
+          const focused = el.contains(document.activeElement);
+          render(o.value);
+          if (focused) el.querySelector('.on')?.focus();
+          onChange(o.value);
+        },
       }, o.icon ? icon(o.icon, 15) : null, o.label));
     }
   };
@@ -231,28 +317,42 @@ export function seg(options, current, onChange, cls = '') {
   el.set = render;
   return el;
 }
+/** When onChange returns a promise that fails, the switch goes back. */
 export function toggle(checked, onChange, label, title) {
   const input = h('input', { type: 'checkbox', checked, role: 'switch' });
-  input.addEventListener('change', () => onChange(input.checked));
+  input.addEventListener('change', () => {
+    const v = input.checked;
+    onChange(v)?.catch?.(() => { if (input.checked === v) input.checked = !v; });
+  });
   return h('label', { class: 'switch', title }, input, label ? h('span', null, label) : null);
 }
 export function selectEl(options, current, onChange, cls = '') {
   const el = h('select', { class: `select ${cls}` }, options.map(o =>
     o.group ? h('optgroup', { label: o.group }, o.options.map(x => h('option', { value: x.value, selected: x.value === current }, x.label)))
       : h('option', { value: o.value, selected: o.value === current, disabled: o.disabled }, o.label)));
-  el.addEventListener('change', () => onChange(el.value));
+  let last = el.value;
+  el.addEventListener('change', () => {
+    const v = el.value, was = last;
+    last = v;
+    onChange(v)?.catch?.(() => { if (el.value === v) el.value = last = was; });
+  });
   return el;
 }
-export function numInput({ value: v, min, max, step = 1, suffix, onChange, width = '100%', cls = '' }) {
+/** @param whole only whole numbers; step is just what the arrows of the field do */
+export function numInput({ value: v, min, max, step = 1, whole = false, suffix, onChange, width = '100%', cls = '' }) {
   const input = h('input', { class: `input num ${cls}`, type: 'number', value: v, min, max, step, style: { width } });
+  let last = v;
   input.addEventListener('change', () => {
     let n = parseFloat(input.value);
-    if (Number.isNaN(n)) n = min ?? 0;
-    if (min != null) n = Math.max(min, n);
-    if (max != null) n = Math.min(max, n);
-    input.value = n;
+    if (!Number.isFinite(n)) { input.value = last; toast('That is not a number, so nothing was changed.', 'info'); return; }
+    if (whole) n = Math.round(n);
+    if (min != null && n < min) { n = min; toast(`The lowest possible value is ${min}.`, 'info'); }
+    if (max != null && n > max) { n = max; toast(`The highest possible value is ${max}.`, 'info'); }
+    input.value = last = n;
     onChange(n);
   });
+  /** For a value that another field changed. */
+  input.show = n => { input.value = last = n; };
   return suffix ? h('span', { class: 'input-suffix', style: { width } }, input, h('span', null, suffix)) : input;
 }
 /**
@@ -264,7 +364,7 @@ export function range({ value: v, min = 0, max = 100, step = 1, onInput, onChang
   const fill = () => el.style.setProperty('--fill', ((el.value - min) / (max - min)) * 100 + '%');
   fill();
   el.addEventListener('input', () => { fill(); onInput?.(+el.value); });
-  el.addEventListener('change', () => onChange?.(+el.value));
+  el.addEventListener('change', () => { if (el.isConnected) onChange?.(+el.value); });
 
   const nudge = dir => {
     const next = Math.min(max, Math.max(min, +(+el.value + dir * step).toFixed(6)));
@@ -278,16 +378,21 @@ export function range({ value: v, min = 0, max = 100, step = 1, onInput, onChang
     const b = h('button', { type: 'button', class: 'btn sm icon range-btn', disabled,
       title: `${dir < 0 ? 'Decrease' : 'Increase'} (hold to repeat)`, 'aria-label': `${dir < 0 ? 'Decrease' : 'Increase'} ${label}` }, glyph);
     let timer = 0, moved = false;
+    const again = () => {
+      if (!b.isConnected) { clearInterval(timer); timer = 0; moved = false; return; } // the page was drawn again meanwhile
+      moved = nudge(dir) || moved;
+    };
     const stop = () => {
       clearTimeout(timer); clearInterval(timer); timer = 0;
-      if (moved) { moved = false; onChange?.(+el.value); }
+      if (moved && b.isConnected) onChange?.(+el.value); // otherwise the page may show another profile by now
+      moved = false;
     };
     b.addEventListener('pointerdown', e => {
       if (e.button !== 0 || b.disabled) return;
       e.preventDefault();
       b.setPointerCapture(e.pointerId);
       moved = nudge(dir) || moved;
-      timer = setTimeout(() => { timer = setInterval(() => { moved = nudge(dir) || moved; }, 70); }, 400);
+      timer = setTimeout(() => { timer = setInterval(again, 70); }, 400);
     });
     b.addEventListener('pointerup', stop);
     b.addEventListener('pointercancel', stop);
@@ -321,7 +426,8 @@ export function sensorPicker(anchor, { filter = () => true, selected = [], max =
       if (s.hardwareName !== lastHw) { lastHw = s.hardwareName; list.append(h('div', { class: 'grp' }, hwShort(s.hardwareName))); }
       const cb = h('input', { type: multi ? 'checkbox' : 'radio', name: 'sp', checked: sel.has(s.id) });
       const row = h('label', { class: 'opt' }, cb, h('span', { class: 'grow ellipsis' }, sensorName(s.id)), h('span', { class: 'v' }, fmt(s.type, value(s.id))));
-      cb.addEventListener('change', () => {
+      // Choosing one: also the one that is selected already, which confirms a guess and is no change to the browser.
+      cb.addEventListener(multi ? 'change' : 'click', () => {
         if (!multi) { sel.clear(); sel.add(s.id); onChange([...sel]); p.close(); return; }
         if (cb.checked) { if (sel.size >= max) { cb.checked = false; toast(`Up to ${max} sensors`, 'info'); return; } sel.add(s.id); }
         else sel.delete(s.id);
@@ -333,11 +439,20 @@ export function sensorPicker(anchor, { filter = () => true, selected = [], max =
     if (!items.length) list.append(h('div', { class: 'empty small' }, 'No matching sensors'));
   };
   search.addEventListener('input', render);
+  // Arrow keys only move here. By themselves they would also choose, and that closes the list.
+  if (!multi) list.addEventListener('keydown', e => {
+    const dir = { ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1 }[e.key];
+    if (!dir && e.key !== 'Enter') return;
+    e.preventDefault();
+    if (!dir) { document.activeElement.click(); return; }
+    const all = [...list.querySelectorAll('input')];
+    all[(all.indexOf(document.activeElement) + dir + all.length) % all.length]?.focus();
+  });
+  render(); // first, because the place depends on the size
   count.textContent = multi ? `${sel.size} / ${max}` : '';
   const p = popover(anchor, h('div', { class: 'picker' },
     h('div', { class: 'row' }, h('b', { class: 'grow' }, title || 'Choose sensors'), count),
     h('div', { class: 'search' }, icon('search', 16), search), list), { onClose });
-  render();
   search.focus();
   return p;
 }

@@ -1,8 +1,8 @@
 // Compact widget: a small always-on-top window with the essentials.
 import { S, api, value, maxOf, parts, fmt, severity, controlName, host, go } from '../core.js';
-import { h, icon, clear, selectEl, guard, paintTemp, hotBadge } from '../ui.js';
+import { h, icon, clear, selectEl, guard, paintTemp, hotBadge, afterPress } from '../ui.js';
 
-let root, refs = {}, fanBox, fanKey = '';
+let root, refs = {}, fanBox, fanKey = '', profSel, profKey;
 
 function big(label, id) {
   const n = h('span'), u = h('small'), sev = h('span');
@@ -18,8 +18,25 @@ function big(label, id) {
   } };
 }
 
+/** The list of profiles, changed in place: drawn again, it would lose the focus and could show an old choice while it has it. */
+function profiles() {
+  const c = S.config;
+  const options = c.profiles.map(x => ({ value: x.id, label: x.name }));
+  const key = JSON.stringify(options);
+  if (key === profKey && profSel?.isConnected) { profSel.value = c.activeProfileId; return profSel; }
+  profKey = key;
+  const had = profSel?.isConnected && document.activeElement === profSel;
+  const sel = selectEl(options, c.activeProfileId, id => guard(api.post(`/api/profiles/${id}/activate`), 'Profile switched')
+    .catch(() => { sel.value = S.config.activeProfileId; }), 'sm grow');
+  if (profSel?.isConnected) profSel.replaceWith(sel);
+  profSel = sel;
+  if (had) sel.focus();
+  return sel;
+}
+
 function build() {
   clear(root);
+  profKey = null;
   const p = S.picks;
   refs = { tiles: [], rows: [] };
   const bigs = h('div', { class: 'big' });
@@ -33,11 +50,11 @@ function build() {
     refs.rows.push({ id, b });
   }
   fanBox = h('div', { class: 'rows' });
-  fanKey = '';
+  fanKey = null;
   const c = S.config;
   root.append(h('div', { class: 'cw' },
     h('div', { class: 'row' },
-      selectEl(c.profiles.map(x => ({ value: x.id, label: x.name })), c.activeProfileId, id => guard(api.post(`/api/profiles/${id}/activate`), 'Profile switched'), 'sm grow'),
+      profiles(),
       h('button', { class: 'btn sm icon', title: 'Full window', onclick: () => (host.available ? host.send('layout', 'restore') : go('overview')) }, icon('full', 14))),
     bigs,
     h('div', { class: 'card' }, rows),
@@ -47,9 +64,9 @@ function build() {
 
 function update() {
   refs.tiles.forEach(t => t.update());
-  for (const r of refs.rows) r.b.textContent = fmt(S.byId.get(r.id).type, value(r.id));
+  for (const r of refs.rows) r.b.textContent = fmt(S.byId.get(r.id)?.type, value(r.id));
   const ctls = (S.tick?.controls || []).filter(c => c.state !== 'bios' || (c.pairedFanId && (maxOf(c.pairedFanId) || 0) > 50)).slice(0, 8);
-  const key = ctls.map(c => c.id).join('|');
+  const key = ctls.map(c => c.id + '=' + controlName(c)).join('|');
   if (key !== fanKey) {
     fanKey = key;
     clear(fanBox);
@@ -66,6 +83,6 @@ export default {
   title: 'Compact',
   mount(el) { root = el; build(); },
   tick: update,
-  config() { build(); },
-  meta() { build(); },
+  config() { profiles(); },
+  meta() { afterPress(build); },
 };

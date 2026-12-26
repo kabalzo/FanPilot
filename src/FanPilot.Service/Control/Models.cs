@@ -19,8 +19,12 @@ public sealed class ControlStatus
     public double HwMin { get; init; }
     public double HwMax { get; init; }
     public bool Stalled { get; init; }
+    /// <summary>The fixed speed on BIOS of a device without an automatic mode, once FanPilot has controlled it.</summary>
+    public double? RestPercent { get; init; }
     /// <summary>no-rpm: driven, but no speed was ever read here. no-reaction: spins, but Identify could not change its speed.</summary>
     public string? Issue { get; init; }
+    /// <summary>Treated as a pump: never tested or run by Keep Cool below 60 %.</summary>
+    public bool Pump { get; init; }
     /// <summary>Fans without an output of their own that follow this one.</summary>
     public List<string> FollowerFanIds { get; init; } = [];
 }
@@ -72,7 +76,11 @@ public sealed class ActiveAlert
     public required string Message { get; init; }
     public double? Value { get; init; }
     public DateTimeOffset Since { get; init; }
+    public bool Notify { get; init; }
 }
+
+/// <summary>Something that goes on being wrong. Level and kind as in the event log.</summary>
+public sealed record Problem(string Level, string Kind, string Message);
 
 public sealed class JobStatus
 {

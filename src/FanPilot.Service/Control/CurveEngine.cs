@@ -13,7 +13,13 @@ internal sealed class CurveEngine
         public double? TargetOut;
         public double? Input;
         public bool SensorLost;
+        public double LostFor;
     }
+
+    /// <summary>A reading may be missing this long (s) before it counts as lost, so a single failed read doesn't start every fan.</summary>
+    private const double Grace = 3;
+    /// <summary>One missing reading is never enough, also when they are 3 s or more apart.</summary>
+    public static bool Lost(double lostFor, double dt) => lostFor > Math.Max(Grace, 1.5 * dt);
 
     private readonly Dictionary<string, State> _state = new();
     private string? _profileId;
@@ -76,7 +82,17 @@ internal sealed class CurveEngine
             return result;
         }
 
-        foreach (var c in profile.Curves) Eval(c);
+        foreach (var c in profile.Curves)
+        {
+            try { Eval(c); }
+            catch (Exception)
+            {
+                // One broken curve must not stop the others (or the fans that don't use it).
+                visiting.Clear();
+                outputs[c.Id] = null;
+                (_state.TryGetValue(c.Id, out var st) ? st : _state[c.Id] = new State()).SensorLost = true;
+            }
+        }
 
         Live = profile.Curves.ToDictionary(c => c.Id, c =>
         {
@@ -93,7 +109,14 @@ internal sealed class CurveEngine
         int n = 0;
         foreach (var id in c.Sensors)
         {
-            if (get(id) is not float v) continue;
+            // Every listed sensor counts: without the hottest one, the rest would just look cool.
+            if (get(id) is not float v)
+            {
+                st.LostFor += dt;
+                if (!Lost(st.LostFor, dt) && st.Ema is not null) return st.Ema;
+                st.Ema = st.HystTemp = null;
+                return null;
+            }
             n++;
             acc = c.SensorAgg switch
             {
@@ -103,6 +126,7 @@ internal sealed class CurveEngine
             };
         }
         if (n == 0) return null;
+        st.LostFor = 0;
         double raw = c.SensorAgg == "avg" ? acc / n : acc;
         if (st.Ema is null || c.ResponseTimeSec <= 0) st.Ema = raw;
         else st.Ema += Math.Min(1, dt / c.ResponseTimeSec) * (raw - st.Ema.Value);

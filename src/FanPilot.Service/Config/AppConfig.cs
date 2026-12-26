@@ -1,6 +1,5 @@
 namespace FanPilot.Service.Config;
 
-/// <summary>Persistent configuration (C:\ProgramData\FanPilot\config.json).</summary>
 /// <summary>Where a temperature turns moderate (amber) and hot (red), in °C.</summary>
 public sealed class TempRange
 {
@@ -8,6 +7,7 @@ public sealed class TempRange
     public double Hot { get; set; }
 }
 
+/// <summary>Persistent configuration (C:\ProgramData\FanPilot\config.json).</summary>
 public sealed class AppConfig
 {
     public int SchemaVersion { get; set; } = 1;
@@ -112,6 +112,8 @@ public sealed class ControlMeta
     public bool NoReaction { get; set; }
     /// <summary>Fans without an output of their own that follow this one (e.g. CPU_OPT follows CPU_FAN).</summary>
     public List<string>? FollowerFanIds { get; set; }
+    /// <summary>Whether a pump is connected here. Null: judged by the names.</summary>
+    public bool? Pump { get; set; }
     /// <summary>Keep Cool leaves this fan on its own mode.</summary>
     public bool CoolExclude { get; set; }
     /// <summary>Keep Cool saw this fan stop and restart below this speed, so it doesn't go lower. Calibrating clears it.</summary>
@@ -145,6 +147,9 @@ public sealed class CalibrationPoint
 
 public sealed class SafetyConfig
 {
+    /// <summary>Neither limit can be set higher than this, and both apply at this temperature even with the override turned off.</summary>
+    public const double CpuCeiling = 105, GpuCeiling = 100;
+
     public bool Enabled { get; set; } = true;
     /// <summary>Any CPU temperature at/above this forces managed fans to 100%.</summary>
     public double CpuCritical { get; set; } = 95;

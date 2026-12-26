@@ -28,7 +28,8 @@ export async function runUpdate() {
   if (busy) return;
   busy = true;
   try {
-    if (S.status.update.phase !== 'ready') {
+    if (S.status.update.phase === 'ready') S.status.update = await api.get('/api/updates'); // the download may be gone meanwhile
+    if (S.status.update?.phase !== 'ready') {
       S.status.update = await guard(api.post('/api/updates/download'));
       emit('update');
       await follow();

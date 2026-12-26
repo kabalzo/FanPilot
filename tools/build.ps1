@@ -24,6 +24,9 @@ if (-not (Test-Path $nssm)) {
     Copy-Item $installed $nssm
 }
 
+# It runs with full rights on every PC, so only the known program goes into setup.
+if ((Get-FileHash $nssm -Algorithm SHA256).Hash -ne 'F689EE9AF94B00E9E3F0BB072B34CAAF207F32DCB4F5782FC9CA351DF9A06C97') { throw "$nssm is not the 64-bit nssm.exe of NSSM 2.24 (https://nssm.cc)." }
+
 if (Test-Path $out) { Remove-Item $out -Recurse -Force }
 foreach ($project in 'Service', 'Tray') {
     dotnet publish "$root\src\FanPilot.$project\FanPilot.$project.csproj" -c Release -o $out --nologo -v q
@@ -40,3 +43,5 @@ if ($LASTEXITCODE) { throw 'Building the installer failed.' }
 Remove-Item $out -Recurse -Force
 if (-not (Get-ChildItem "$root\dist" -Force)) { Remove-Item "$root\dist" }
 Write-Host "Done: $root\FanPilot-Setup.exe"
+$version = ([xml](Get-Content "$root\Directory.Build.props")).Project.PropertyGroup.Version | Select-Object -First 1
+Write-Host "For a GitHub release, upload it as FanPilot-$version-Setup.exe: the built-in update looks for that name."

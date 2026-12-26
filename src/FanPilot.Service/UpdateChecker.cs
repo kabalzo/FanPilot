@@ -25,6 +25,8 @@ public sealed class UpdateChecker(ConfigStore config, IHostApplicationLifetime l
     private readonly object _gate = new();
     private Task _run = Task.CompletedTask;
     private long? _checkedTick;
+    /// <summary>When <see cref="_latest"/> was first seen.</summary>
+    private long _latestTick;
     private volatile Release? _latest;
 
     public static Version Current { get; } = Trim(typeof(UpdateChecker).Assembly.GetName().Version ?? new Version(0, 0, 0));
@@ -81,8 +83,9 @@ public sealed class UpdateChecker(ConfigStore config, IHostApplicationLifetime l
         var latest = await FetchAsync(ct);
         lock (_gate)
         {
-            // GitHub's cached answers can be a minute or two behind: don't go back to an older release.
-            if (_latest is { } known && known.Version > latest.Version) latest = known;
+            // GitHub's cached answers can be a minute or two behind: don't go back to an older release. After that, the newer one was withdrawn.
+            if (_latest is { } known && known.Version > latest.Version && Environment.TickCount64 - _latestTick < 600_000) latest = known;
+            if (_latest?.Version != latest.Version) _latestTick = Environment.TickCount64;
             _latest = latest;
             _checkedTick = Environment.TickCount64;
         }

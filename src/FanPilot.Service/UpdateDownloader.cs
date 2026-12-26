@@ -4,12 +4,12 @@ namespace FanPilot.Service;
 
 /// <summary>
 /// Downloads the setup program of the newest release to the "updates" folder next to the program, which only
-/// administrators can write to, and checks it against the SHA-256 GitHub lists for it. The service never runs it:
+/// administrators can write to (setup makes sure of that), and checks it against the SHA-256 GitHub lists for it. The service never runs it:
 /// the tray app does, as the signed-in user, so Windows asks for permission and setup is visible.
 /// </summary>
 public sealed class UpdateDownloader(UpdateChecker checker, IHostApplicationLifetime life, ILogger<UpdateDownloader> log) : IHostedService
 {
-    private sealed record Progress(string Phase, Version? Version = null, int Percent = 0, string? Error = null);
+    private sealed record Progress(string Phase, Version? Version = null, int Percent = 0, string? Error = null, string? Sha256 = null);
 
     /// <summary>Must match UpdateLauncher in the tray app.</summary>
     private static readonly string Dir = Path.Combine(AppContext.BaseDirectory, "updates");
@@ -26,8 +26,8 @@ public sealed class UpdateDownloader(UpdateChecker checker, IHostApplicationLife
     {
         if (checker.Latest is not { } latest) return null;
         var p = _progress;
-        // A newer release came out after this one was downloaded.
-        if (p.Phase == "ready" && p.Version < latest.Version) p = new("idle");
+        // A newer release came out after this one was downloaded, its file was replaced on GitHub, or a virus scanner removed the download.
+        if (p.Phase == "ready" && (p.Version != latest.Version || p.Sha256 != latest.Sha256 || !File.Exists(Path.Combine(Dir, UpdateChecker.SetupName(latest.Version))))) p = new("idle");
         return new
         {
             available = checker.Available,
@@ -36,6 +36,7 @@ public sealed class UpdateDownloader(UpdateChecker checker, IHostApplicationLife
             version = p.Version?.ToString(3),
             percent = p.Percent,
             error = p.Error,
+            sha256 = p.Phase == "ready" ? p.Sha256 : null, // the tray app checks it again right before starting it
         };
     }
 
@@ -72,7 +73,7 @@ public sealed class UpdateDownloader(UpdateChecker checker, IHostApplicationLife
             http.DefaultRequestHeaders.Add("User-Agent", "FanPilot");
             await FetchAsync(http, release.Url, release.Size, release.Sha256, file, Stall, pct => _progress = new("downloading", release.Version, pct), ct);
             log.LogInformation("Update {Version} downloaded and verified: {File}", release.Version, file);
-            _progress = new("ready", release.Version, 100);
+            _progress = new("ready", release.Version, 100, Sha256: release.Sha256);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
         catch (Exception ex)
@@ -116,7 +117,11 @@ public sealed class UpdateDownloader(UpdateChecker checker, IHostApplicationLife
             }
             if (done != size || !Convert.ToHexString(hash.GetHashAndReset()).Equals(sha256, StringComparison.OrdinalIgnoreCase))
                 throw new UpdateException("The downloaded file doesn't match the one on GitHub, so it was deleted. Try again.");
-            File.Move(part, file, true);
+            for (int i = 0; ; i++)
+            {
+                try { File.Move(part, file, true); break; }
+                catch (Exception ex) when (i < 40 && ex is IOException or UnauthorizedAccessException) { await Task.Delay(250, ct); } // a virus scanner looks at it
+            }
         }
         finally
         {

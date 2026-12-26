@@ -48,6 +48,7 @@ internal sealed class AppSettings
 internal static class Startup
 {
     private const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+    private const string ApprovedKey = @"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
     private const string Name = "FanPilot";
 
     private static string Command => $"\"{Environment.ProcessPath}\" --background";
@@ -59,7 +60,7 @@ internal static class Startup
             try
             {
                 using var k = Registry.CurrentUser.OpenSubKey(RunKey);
-                return k?.GetValue(Name) is string s && s.Length > 0;
+                return k?.GetValue(Name) is string s && s.Length > 0 && !DisabledInWindows();
             }
             catch { return false; }
         }
@@ -68,21 +69,36 @@ internal static class Startup
             try
             {
                 using var k = Registry.CurrentUser.CreateSubKey(RunKey);
-                if (value) k.SetValue(Name, Command);
+                if (value)
+                {
+                    k.SetValue(Name, Command);
+                    if (DisabledInWindows()) using (var a = Registry.CurrentUser.OpenSubKey(ApprovedKey, true)) a?.DeleteValue(Name, false);
+                }
                 else k.DeleteValue(Name, false);
             }
             catch { /* policy may block it */ }
         }
     }
 
-    /// <summary>Keeps the Run entry pointing at this exe if the app was moved or reinstalled elsewhere.</summary>
+    /// <summary>Turned off in Task Manager or in Settings → Apps → Startup, which leaves the Run entry in place.</summary>
+    private static bool DisabledInWindows()
+    {
+        using var k = Registry.CurrentUser.OpenSubKey(ApprovedKey);
+        return k?.GetValue(Name) is byte[] { Length: > 0 } b && (b[0] & 1) != 0;
+    }
+
+    /// <summary>
+    /// Points the Run entry at this exe when the one it names is gone (FanPilot was moved). While that one exists it stays:
+    /// starting another copy, such as a build being tested, must not make it the one that starts with Windows.
+    /// </summary>
     public static void Repair()
     {
         try
         {
             using var k = Registry.CurrentUser.OpenSubKey(RunKey, true);
-            if (k?.GetValue(Name) is string s && s.Length > 0 && !string.Equals(s, Command, StringComparison.OrdinalIgnoreCase))
-                k.SetValue(Name, Command);
+            if (k?.GetValue(Name) is not string s || s.Length == 0 || string.Equals(s, Command, StringComparison.OrdinalIgnoreCase)) return;
+            var exe = s.StartsWith('"') ? s[1..].Split('"')[0] : s.Split(" --")[0];
+            if (!File.Exists(Environment.ExpandEnvironmentVariables(exe))) k.SetValue(Name, Command);
         }
         catch { /* ignore */ }
     }

@@ -53,22 +53,28 @@ internal sealed class TrayIcon : NativeWindow, IDisposable
         _ownsIcon = ownsIcon;
         _tip = tip.Length > 127 ? tip[..127] : tip;
         var d = Data(NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP);
-        if (!_added)
-        {
-            _added = Shell_NotifyIcon(NIM_ADD, ref d);
-            if (_added)
-            {
-                d.uVersion = NOTIFYICON_VERSION_4;
-                Shell_NotifyIcon(NIM_SETVERSION, ref d);
-            }
-        }
-        else if (!Shell_NotifyIcon(NIM_MODIFY, ref d))
-        {
-            _added = false; // explorer may have restarted; re-add next time
-        }
+        if (!_added || !Shell_NotifyIcon(NIM_MODIFY, ref d)) Add(ref d);
         if (old != IntPtr.Zero && old != hIcon && freeOld) DestroyIcon(old);
     }
     private bool _ownsIcon;
+
+    private void Add(ref NOTIFYICONDATA d)
+    {
+        _added = Shell_NotifyIcon(NIM_ADD, ref d);
+        if (!_added)
+        {
+            // While Explorer is busy a call can fail although it worked, and then the icon is already there. Start over.
+            var gone = Data(0);
+            Shell_NotifyIcon(NIM_DELETE, ref gone);
+            _added = Shell_NotifyIcon(NIM_ADD, ref d);
+        }
+        if (!_added) return; // no taskbar yet; the next change tries again
+        d.uVersion = NOTIFYICON_VERSION_4;
+        Shell_NotifyIcon(NIM_SETVERSION, ref d);
+    }
+
+    /// <summary>False when the last attempt to show the icon failed.</summary>
+    public bool Shown => _added;
 
     public void SetTip(string tip)
     {
@@ -78,12 +84,14 @@ internal sealed class TrayIcon : NativeWindow, IDisposable
         Shell_NotifyIcon(NIM_MODIFY, ref d);
     }
 
+    public const int MaxBalloonText = 255;
+
     public void ShowBalloon(string title, string text, int level)
     {
         if (!_added) return;
         var d = Data(NIF_INFO);
         d.szInfoTitle = title.Length > 63 ? title[..63] : title;
-        d.szInfo = text.Length > 255 ? text[..255] : text;
+        d.szInfo = text.Length > MaxBalloonText ? text[..MaxBalloonText] : text;
         d.dwInfoFlags = (level >= 2 ? NIIF_ERROR : level == 1 ? NIIF_WARNING : NIIF_INFO) | NIIF_RESPECT_QUIET_TIME;
         Shell_NotifyIcon(NIM_MODIFY, ref d);
     }

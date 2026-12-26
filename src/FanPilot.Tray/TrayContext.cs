@@ -31,9 +31,11 @@ internal sealed class TrayContext : ApplicationContext
     private string _lastTheme = "dark";
     private string? _lastAccent;
     private long _lastEventId = -1;
+    /// <summary>What a notification was shown for: events get new numbers when the service gets its database back.</summary>
+    private readonly HashSet<(long Ts, string Message)> _notified = [];
     private DateTime _lastEventPoll;
 
-    public TrayContext(string? url, string? page, string? layout, bool background)
+    public TrayContext(string? url, string? page, string? layout, bool background, bool test = false)
     {
         Client = new ServiceClient(url);
         // Start-with-Windows is chosen in setup (and can be changed in the tray menu).
@@ -57,8 +59,8 @@ internal sealed class TrayContext : ApplicationContext
         _poll.Start();
         _ = PollAsync();
 
-        Startup.Repair();
-        StartPipeServer();
+        if (url == null && !test) Startup.Repair(); // not for a copy that watches some other service
+        if (url == null && !test) StartPipeServer();
         if (!background) OpenMain(page, layout);
     }
 
@@ -80,7 +82,7 @@ internal sealed class TrayContext : ApplicationContext
             if (!_updateCheckSent) { _updateCheckSent = true; _ = RequestUpdateCheckAsync(); }
             if (s?.Common is { } c) { _lastTheme = c.Theme ?? _lastTheme; _lastAccent = c.Accent; }
             UpdateIcon();
-            if (s?.Common?.InstallUpdate == true) await ClaimUpdateAsync();
+            if (s?.Common?.InstallUpdate == true && SessionActive()) await ClaimUpdateAsync();
             if (_flyout.Visible) _flyout.SetData(_summary, Pal(), null);
             await PollEventsAsync();
         }
@@ -95,7 +97,8 @@ internal sealed class TrayContext : ApplicationContext
                 UpdateIcon();
                 if (_flyout.Visible) _flyout.SetData(null, Pal(), "Service not running");
             }
-            if (_fails % 5 == 0) Client.Rediscover();
+            else if (!_tray.Shown) UpdateIcon(); // showing it failed: try again
+            if (_fails % 5 == 2 && await Client.RediscoverAsync()) _main?.Reconnect();
         }
         finally
         {
@@ -124,7 +127,7 @@ internal sealed class TrayContext : ApplicationContext
         try
         {
             var u = await Client.UpdateAsync();
-            error = UpdateLauncher.Start(AppContext.BaseDirectory, u?.Phase == "ready" ? u.Version : null);
+            error = UpdateLauncher.Start(AppContext.BaseDirectory, u?.Phase == "ready" ? u.Version : null, u?.Sha256);
         }
         catch (Exception ex) { error = ex.Message; }
         if (error != null) Notify("FanPilot update", error, 1);
@@ -132,7 +135,8 @@ internal sealed class TrayContext : ApplicationContext
 
     private void UpdateIcon()
     {
-        if (!_online || _summary is not { Ready: true } s || s.Icon == null)
+        if (!_tray.Shown) _iconKey = ""; // showing it failed: try again
+        if (!_online || _summary is not { Ready: true } s)
         {
             string key = _online ? "starting" : "offline";
             string tip = _online ? "FanPilot — " + (_summary?.Status ?? "starting…") : "FanPilot — service not running\nClick for options";
@@ -141,15 +145,25 @@ internal sealed class TrayContext : ApplicationContext
             return;
         }
         var p = Pal();
-        int sev = s.Safety?.Active == true ? 2 : s.Icon.Sev;
+        bool safety = s.Safety?.Active == true;
+        // No CPU temperature, for example: the plain icon, but still with the state in the tooltip and red in an emergency.
+        if (s.Icon == null && !safety)
+        {
+            string plain = BuildTip(s);
+            if (_iconKey != "plain") { _tray.Set(_smallIcon.Handle, plain, ownsIcon: false); _iconKey = "plain"; _tip = plain; }
+            else if (plain != _tip) { _tray.SetTip(plain); _tip = plain; }
+            return;
+        }
+        string label = s.Icon?.Text ?? "!";
+        int sev = safety ? 2 : s.Icon!.Sev;
         // Temperatures: blue cool, amber moderate, red hot. Other sensors on the icon use the accent colour.
         var (bg, fg) = p.IconFill(sev);
         int size = SystemInformation.SmallIconSize.Width;
-        string iconKey = $"{s.Icon.Text}|{bg.ToArgb()}|{size}";
+        string iconKey = $"{label}|{bg.ToArgb()}|{size}";
         string tipText = BuildTip(s);
         if (iconKey != _iconKey)
         {
-            var h = IconRenderer.Render(s.Icon.Text, bg, fg, size);
+            var h = IconRenderer.Render(label, bg, fg, size);
             _tray.Set(h, tipText, ownsIcon: true);
             _iconKey = iconKey;
             _tip = tipText;
@@ -161,10 +175,10 @@ internal sealed class TrayContext : ApplicationContext
         }
     }
 
-    /// <summary>The standard hover tooltip (at most 127 characters): profile, temperatures, busiest fans, alert.</summary>
+    /// <summary>The standard hover tooltip (at most 127 characters): profile, temperatures, alert, the first two fans of the panel.</summary>
     internal static string BuildTip(Summary s)
     {
-        var lines = new List<string> { "FanPilot" + (s.Common?.Profile?.Name is { } pn ? " · " + pn : "") + (s.Common?.ControlEnabled == false ? " (paused)" : "") };
+        var lines = new List<string> { "FanPilot" + (s.Common?.Profile?.Name is { } pn ? " · " + (pn.Length > 30 ? pn[..29].TrimEnd() + "…" : pn) : "") + (s.Common?.ControlEnabled == false ? " (paused)" : "") };
         if (s.Safety?.Active == true) lines.Add("Safety override: fans at 100%");
         else if (s.Alerts is { Count: > 0 } al) lines.Add("Alert: " + al[0].Name);
         // The service's tooltip is "FanPilot — CPU 61 °C · GPU 31 °C": keep the readings part.
@@ -180,36 +194,72 @@ internal sealed class TrayContext : ApplicationContext
 
     private async Task PollEventsAsync()
     {
-        if ((DateTime.UtcNow - _lastEventPoll).TotalSeconds < 4) return;
+        if ((DateTime.UtcNow - _lastEventPoll).TotalSeconds < 4 || !CanNotify) return; // at sign-in the taskbar may not be there yet
         _lastEventPoll = DateTime.UtcNow;
         if (_lastEventId < 0)
         {
+            // Nobody was told about what happened before now, so what still goes on is shown. The rest is history.
             var last = await Client.EventsAsync(0, 1, _cts.Token);
+            var now = await Client.SummaryAsync(_cts.Token);
             _lastEventId = last.Count > 0 ? last[0].Id : 0;
+            Tell(now?.Problems ?? []);
             return;
         }
         var ev = await Client.EventsAsync(_lastEventId, 50, _cts.Token);
-        if (ev.Count == 0) return;
+        if (ev.Count == 0)
+        {
+            // A new database (after "Delete all history", or a damaged one) may count from the start again.
+            var newest = await Client.EventsAsync(0, 1, _cts.Token);
+            if (newest.Count > 0 && newest[0].Id < _lastEventId) _lastEventId = newest[0].Id - 1;
+            return;
+        }
         _lastEventId = ev.Max(e => e.Id);
-        // One notification per poll: the most severe of what happened.
-        var notify = ev.Where(e => e.Kind switch
+        // Not old ones: event numbers jump when the service gets its database back.
+        long recent = DateTimeOffset.UtcNow.AddMinutes(-5).ToUnixTimeSeconds();
+        _notified.RemoveWhere(n => n.Ts < recent);
+        var found = ev.Where(e => e.Ts >= recent && !_notified.Contains((e.Ts, e.Message)) && e.Kind switch
             {
                 "alert" => true,
-                "safety" or "stall" => e.Level == "critical",
+                "safety" => e.Level != "info", // a warning: a temperature it needs can't be read
+                "stall" or "service" or "fan" => e.Level == "critical",
                 "sensor" => true,
                 _ => false,
             })
-            .OrderByDescending(e => e.Level == "critical" ? 2 : e.Level == "warning" ? 1 : 0).ThenByDescending(e => e.Id)
-            .FirstOrDefault();
-        if (notify == null) return;
+            .OrderByDescending(e => e.Id).ToList();
+        foreach (var e in found) _notified.Add((e.Ts, e.Message));
+        Tell(found.Select(e => new ProblemInfo(e.Level, e.Kind, e.Message)));
+    }
+
+    private bool CanNotify => _tray.Shown;
+
+    /// <summary>One notification: the most severe one, and with it what else is critical.</summary>
+    private void Tell(IEnumerable<ProblemInfo> what)
+    {
+        var found = what.OrderByDescending(e => e.Level == "critical" ? 2 : e.Level == "warning" ? 1 : 0).ToList();
+        if (found.Count == 0) return;
+        var notify = found[0];
         string title = notify.Kind switch
         {
-            "safety" => "Safety override",
+            "safety" => notify.Level == "critical" ? "Safety override" : "Overheating protection",
             "stall" => "Fan stopped",
+            "service" or "fan" => "Fan control",
             "sensor" => "Sensor lost",
-            _ => notify.Level == "critical" ? "Critical temperature" : "Temperature alert",
+            _ => notify.Level == "critical" ? "Critical alert" : "Alert", // a rule can be about any sensor
         };
-        Notify(title, notify.Message, notify.Level == "critical" ? 2 : notify.Level == "warning" ? 1 : 0);
+        Notify(title, WithOthers(notify.Message, found.Skip(1).Where(e => e.Level == "critical").Select(e => e.Message).ToList()), notify.Level == "critical" ? 2 : notify.Level == "warning" ? 1 : 0);
+    }
+
+    /// <summary>Adds the other messages as far as Windows shows them, and otherwise how many there are.</summary>
+    internal static string WithOthers(string text, List<string> others)
+    {
+        for (int i = 0; i < others.Count; i++)
+        {
+            string more = $"\n+{others.Count - i} more under Alerts", next = text + "\n" + others[i];
+            if (next.Length + (i < others.Count - 1 ? more.Length : 0) > TrayIcon.MaxBalloonText)
+                return (text.Length + more.Length > TrayIcon.MaxBalloonText ? text[..(TrayIcon.MaxBalloonText - more.Length - 1)] + "…" : text) + more;
+            text = next;
+        }
+        return text;
     }
 
     public void Notify(string title, string text, int level) => _tray.ShowBalloon(title, text, level);
@@ -261,7 +311,7 @@ internal sealed class TrayContext : ApplicationContext
 
         ToolStripMenuItem Item(string text, Action? onClick = null, bool check = false, string? tag = null)
         {
-            var it = new ToolStripMenuItem(text) { Checked = check, Tag = tag, Padding = new Padding(0, 3, 0, 3) };
+            var it = new ToolStripMenuItem(text.Replace("&", "&&")) { Checked = check, Tag = tag, Padding = new Padding(0, 3, 0, 3) };
             if (onClick != null) it.Click += (_, _) => onClick();
             return it;
         }
@@ -276,7 +326,7 @@ internal sealed class TrayContext : ApplicationContext
             return it;
         }
 
-        var header = Item(ready ? (s!.Tooltip ?? "FanPilot").Replace("FanPilot — ", "") : _online ? "FanPilot — starting…" : "FanPilot — service not running", tag: "header");
+        var header = Item(ready ? (s!.Tooltip ?? "FanPilot").Replace("FanPilot — ", "") : _online ? "FanPilot — " + (s?.Status is { Length: > 60 } l ? l[..60] + "…" : s?.Status ?? "starting…") : "FanPilot — service not running", tag: "header");
         m.Items.Add(header);
         m.Items.Add(new ToolStripSeparator());
         var open = Item("Open dashboard", () => OpenMain());
@@ -316,14 +366,14 @@ internal sealed class TrayContext : ApplicationContext
             };
             if (boosting) { boostItems.Add(new ToolStripSeparator()); boostItems.Add(Item("Stop boost", () => Do(() => Client.PostAsync("api/boost", new { minutes = 0 })))); }
             m.Items.Add(Sub(boosting ? "Boost (running)" : "Boost — all fans 100%", [.. boostItems]));
-            m.Items.Add(Item("Keep Cool", () => Do(() => Client.PostAsync("api/control/keep-cool", new { enabled = !c.KeepCool })), c.KeepCool && c.ControlEnabled));
+            m.Items.Add(Item("Keep Cool", () => Do(() => Client.PostAsync("api/control/keep-cool", new { enabled = !(c.KeepCool && c.ControlEnabled) })), c.KeepCool && c.ControlEnabled)); // while paused, it turns on again
             m.Items.Add(Item("Pause fan control", () => Do(() => Client.PostAsync("api/control/enabled", new { enabled = !c.ControlEnabled })), !c.ControlEnabled));
             m.Items.Add(new ToolStripSeparator());
             m.Items.Add(Item("Restart service", () => Do(() => Client.PostAsync("api/service/restart"))));
         }
         else
         {
-            m.Items.Add(Item("Start service", StartService));
+            m.Items.Add(_online ? Item("Restart service", () => Do(() => Client.PostAsync("api/service/restart"))) : Item("Start service", StartService));
             m.Items.Add(new ToolStripSeparator());
         }
         m.Items.Add(Item("Start with Windows", () => Startup.Enabled = !Startup.Enabled, Startup.Enabled));
@@ -355,27 +405,39 @@ internal sealed class TrayContext : ApplicationContext
     public void OpenMain(string? page = null, string? layout = null)
     {
         HideFlyout();
-        if (_main == null || _main.IsDisposed)
+        var main = _main;
+        if (main == null || main.IsDisposed)
         {
-            _main = new MainWindow(this, _settings, page, layout);
-            _main.FormClosed += (_, _) =>
+            _main = main = new MainWindow(this, _settings, page, layout);
+            main.FormClosed += (_, _) =>
             {
                 _main = null;
                 // Give back the browser engine's memory right away.
                 GC.Collect();
                 GC.WaitForPendingFinalizers();
             };
-            _main.Show();
+            main.Show();
         }
         else
         {
-            if (_main.WindowState == FormWindowState.Minimized) _main.WindowState = FormWindowState.Normal;
-            _main.Show();
-            if (page != null) _main.NavigatePage(page);
-            if (layout != null) _main.ApplyLayout(layout);
+            if (main.WindowState == FormWindowState.Minimized) ShowWindow(main.Handle, SW_RESTORE); // back to maximised if it was
+            main.Show();
+            if (page != null) main.OpenPage(page);
+            if (layout != null) main.ApplyLayout(layout, toggle: false);
+            else if (page == null && main.Compact) main.ApplyLayout("restore"); // "open the dashboard": the widget only has the essentials
         }
-        _main.Activate();
-        SetForegroundWindow(_main.Handle);
+        if (_main != main || main.IsDisposed) return; // closed again at once: the browser engine is missing
+        main.Activate();
+        SetForegroundWindow(main.Handle);
+    }
+
+    /// <summary>The browser engine of a window crashed.</summary>
+    public void ReopenMain(MainWindow window, bool reopen)
+    {
+        if (window != _main) return;
+        window.Close();
+        if (reopen) OpenMain();
+        else Notify("FanPilot", "The dashboard window keeps crashing. You can use “Open in browser” in this icon's menu instead.", 1);
     }
 
     public void OpenInBrowser(string hash)
@@ -388,10 +450,32 @@ internal sealed class TrayContext : ApplicationContext
     {
         try
         {
-            Process.Start(new ProcessStartInfo("sc.exe", "start FanPilot") { UseShellExecute = true, Verb = "runas", WindowStyle = ProcessWindowStyle.Hidden });
+            var sc = Path.Combine(Environment.SystemDirectory, "sc.exe");
+            // After several quick exits NSSM waits before it tries again. The service is then paused, and can't be started but continued.
+            string state;
+            using (var query = Process.Start(new ProcessStartInfo(sc, "query FanPilot") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true })!) state = query.StandardOutput.ReadToEnd();
+            var start = Process.Start(new ProcessStartInfo(sc, (IsPaused(state) ? "continue" : "start") + " FanPilot") { UseShellExecute = true, Verb = "runas", WindowStyle = ProcessWindowStyle.Hidden });
             Notify("FanPilot", "Starting the service… the dashboard reconnects automatically.", 0);
+            if (start != null) _ = ReportStart(start);
         }
         catch (Win32Exception) { /* UAC prompt cancelled */ }
+    }
+
+    /// <summary>From the answer of "sc query". The words depend on the language of Windows, the number doesn't: 7 is SERVICE_PAUSED.</summary>
+    internal static bool IsPaused(string answer) => System.Text.RegularExpressions.Regex.IsMatch(answer, @":\s*7\s+[^\s(]");
+
+    private async Task ReportStart(Process start)
+    {
+        try
+        {
+            using (start)
+            {
+                await start.WaitForExitAsync(_cts.Token);
+                if (start.ExitCode is 0 or 1056) return; // 1056: it runs already
+                Notify("FanPilot", $"Windows couldn't start the service (error {start.ExitCode}).", 1);
+            }
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or InvalidOperationException or Win32Exception) { /* closing, or Windows doesn't tell */ }
     }
 
     // ---------------------------------------------------------------- single instance commands
@@ -440,7 +524,7 @@ internal sealed class TrayContext : ApplicationContext
         _poll.Stop();
         _main?.Close();
         _menu?.Dispose();
-        _flyout.Close();
+        _flyout.Dispose();
         _tray.Dispose();
         base.ExitThreadCore();
     }

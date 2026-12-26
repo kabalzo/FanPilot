@@ -1,9 +1,9 @@
-import { S, api, value, maxOf, minOf, parts, fmt, sensorLabel, hwShort, severity, liveSeries, alignSeries, seedHistory, axisFormatter, ago, go, controlName, fmtTime, clamp } from '../core.js';
-import { h, icon, clear, procCell, fanState, fanBadge, wire, seg, paintTemp, hotBadge } from '../ui.js';
+import { S, api, value, maxOf, minOf, parts, fmt, sensorLabel, hwShort, severity, liveSeries, alignSeries, seedHistory, axisFormatter, ago, go, controlName, fmtTime, clamp, browserStore } from '../core.js';
+import { h, icon, clear, procCell, fanState, fanBadge, wire, seg, paintTemp, hotBadge, keepFocus } from '../ui.js';
 import { TimeChart, sparkline, seriesColor, cssVar } from '../charts.js';
 
 const WINDOW = 600; // seconds shown in the live views
-let root, tiles = [], tilesEl, tilesRo, chart, chartMode = localStorage.getItem('fp.ov.mode') || 'temp', legendEl, fanList, fanEls = new Map(), fanKey = '', procBody, procSort = 'cpu', procTimer, evList, evTimer, pinnedEl, pinnedRows = [];
+let root, tiles = [], tilesEl, tilesRo, chart, chartMode = browserStore.get('fp.ov.mode') || 'temp', legendEl, fanList, fanEls = new Map(), fanKey = '', procBody, procSort = 'cpu', procTimer, evList, evTimer, pinnedEl, pinnedRows = [];
 
 // Nothing on this page may change size because a reading changed (9.9 W → 10 W, a "Hot" badge, a
 // process with a description): on a narrow screen that re-wraps text, a whole row of cards grows,
@@ -150,12 +150,15 @@ function powerTile() {
 function listTile(title, ic, ids) {
   ids = ids.filter(id => S.byId.has(id));
   if (!ids.length) return null;
-  const rows = ids.map(id => ({ id, b: h('b', { class: 'num' }), sev: h('span') }));
+  const rows = ids.map(id => ({ id, name: h('span', { class: 'ellipsis' }), b: h('b', { class: 'num' }), sev: h('span') }));
+  const names = () => rows.forEach(r => { r.name.textContent = sensorLabel(r.id); r.name.title = `${sensorLabel(r.id)} · ${S.byId.get(r.id)?.hardwareName ?? ''}`; });
+  names();
   const el = h('div', { class: 'card tile', onclick: () => go('history', { ids: ids.join(','), range: '6h' }) },
     h('div', { class: 't-label' }, icon(ic, 16), title),
-    h('div', { class: 't-list' }, rows.map(r => h('div', { class: 'r' }, h('span', { class: 'ellipsis', title: `${sensorLabel(r.id)} · ${S.byId.get(r.id).hardwareName}` }, sensorLabel(r.id)), r.sev, r.b))));
+    h('div', { class: 't-list' }, rows.map(r => h('div', { class: 'r' }, r.name, r.sev, r.b))));
   return {
     el,
+    names,
     update() {
       for (const r of rows) {
         const v = value(r.id);
@@ -183,10 +186,13 @@ function fanSensors() {
 }
 const MODE_TYPE = { temp: 'Temperature', load: 'Load', power: 'Power', fans: 'Fan' };
 
+/** The lines the user has hidden. Kept when the chart is made again, as after each new connection. */
+const hiddenLines = new Set();
 function buildChart(host) {
   chart?.destroy();
   const type = MODE_TYPE[chartMode];
   chart = new TimeChart(host, {
+    hiddenIds: hiddenLines,
     height: 240,
     format: v => fmt(type, v),
     axisFormat: axisFormatter(type),
@@ -203,10 +209,12 @@ function buildChart(host) {
 }
 // The widest reading each chart mode shows, so every legend value gets a slot that fits it.
 const LEGEND_WIDEST = { temp: () => fmt('Temperature', 100), load: () => fmt('Load', 100), power: () => fmt('Power', 888), fans: () => fmt('Fan', 8888) };
+let legendIds = '';
 function renderLegend(ids) {
+  legendIds = ids.join();
   clear(legendEl);
   ids.forEach((id, i) => {
-    const li = h('span', { class: 'li', 'data-id': id, title: 'Show / hide' },
+    const li = h('span', { class: `li${chart?.hiddenIds.has(id) ? ' off' : ''}`, 'data-id': id, title: 'Show / hide' },
       h('span', { class: 'key', style: { background: seriesColor(i) } }), h('b'), h('span', null, sensorLabel(id)));
     li.addEventListener('click', () => { chart.toggleSeries(id); li.classList.toggle('off'); });
     legendEl.append(li);
@@ -224,6 +232,7 @@ function renderLegend(ids) {
 function updateChart() {
   if (!chart) return;
   const ids = chartSeries();
+  if (ids.join() !== legendIds) { renderLegend(ids); seedHistory(ids, WINDOW).then(() => updateChart()); } // a fan started, say
   const type = MODE_TYPE[chartMode];
   const now = S.tick?.t || Date.now();
   const { t, step, values } = alignSeries(ids.map(id => liveSeries(id, WINDOW)));
@@ -247,9 +256,10 @@ function fanRows() {
   const spun = r => (r.ctl?.pairedFanId ? (maxOf(r.ctl.pairedFanId) || 0) : r.sensor ? (maxOf(r.sensor.id) || 0) : (r.rpm || 0)) > 50;
   return [...rows.filter(spun), ...rows.filter(r => !spun(r))];
 }
+const isReady = () => !!S.tick?.ready;
 function renderFans() {
   const rows = fanRows();
-  const key = rows.map(r => r.key).join('|');
+  const key = rows.map(r => r.key + '=' + r.name).join('|') || (isReady() ? 'none' : S.tick?.status);
   if (key !== fanKey) {
     fanKey = key;
     clear(fanList);
@@ -271,7 +281,7 @@ function renderFans() {
       fanList.append(row);
       fanEls.set(r.key, r.el);
     }
-    if (!rows.length) fanList.append(h('div', { class: 'empty' }, icon('fan', 28), 'No fans detected', h('div', { class: 'small' }, 'Motherboard fan headers need the service to run as administrator with the PawnIO driver.')));
+    if (!rows.length) fanList.append(!isReady() ? h('div', { class: 'empty' }, icon('fan', 28), S.tick?.status || '') : h('div', { class: 'empty' }, icon('fan', 28), 'No fans detected', h('div', { class: 'small' }, 'Motherboard fan headers need the service to run as administrator with the PawnIO driver.')));
   }
   for (const r of rows) {
     const e = fanEls.get(r.key);
@@ -340,15 +350,15 @@ function renderPinned() {
   seedHistory(ids, WINDOW);
   pinnedEl.append(h('div', { class: 'card-h' }, h('h2', null, 'Pinned sensors'), h('span', { class: 'sub' }, 'Pin or unpin on the Sensors page'), h('div', { class: 'spacer' }),
     h('button', { class: 'btn sm ghost', onclick: () => go('history', { ids: ids.slice(0, 8).join(','), range: '6h' }) }, icon('history', 14), 'History')));
-  const tbl = h('table', { class: 'table' }, h('tbody'));
+  const tbl = h('table', { class: 'table pinned' }, h('tbody'));
   for (const id of ids) {
     const s = S.byId.get(id);
-    const b = h('b', { class: 'num' }), mn = h('td', { class: 'r faint' }), mx = h('td', { class: 'r faint' }), cv = h('canvas', { class: 'spark', style: { width: '120px', height: '24px', display: 'block' } });
+    const b = h('b', { class: 'num' }), mn = h('td', { class: 'r faint lowhigh' }), mx = h('td', { class: 'r faint lowhigh' }), cv = h('canvas', { class: 'spark', style: { width: '120px', height: '24px', display: 'block' } });
     tbl.tBodies[0].append(h('tr', { style: { cursor: 'pointer' }, onclick: () => go('history', { ids: id, range: '6h' }) },
       h('td', null, h('div', null, sensorLabel(id)), h('div', { class: 'sub' }, hwShort(s.hardwareName))), h('td', null, cv), mn, mx, h('td', { class: 'r' }, b)));
     pinnedRows.push({ id, s, b, mn, mx, cv });
   }
-  pinnedEl.append(tbl);
+  pinnedEl.append(h('div', { style: { overflowX: 'auto' } }, tbl));
 }
 function updatePinned() {
   for (const r of pinnedRows) {
@@ -397,7 +407,7 @@ function build() {
   const modes = [{ value: 'temp', label: 'Temperatures' }, { value: 'load', label: 'Load' }, { value: 'fans', label: 'Fans' }, { value: 'power', label: 'Power' }];
   const chartCard = h('div', { class: 'card' },
     h('div', { class: 'card-h' }, h('h2', null, 'Live'), h('span', { class: 'sub' }, 'Last 10 minutes · click for history at that moment'), h('div', { class: 'spacer' }),
-      seg(modes, chartMode, m => { chartMode = m; localStorage.setItem('fp.ov.mode', m); buildChart(chartHost); })),
+      seg(modes, chartMode, m => { chartMode = m; browserStore.set('fp.ov.mode', m); buildChart(chartHost); })),
     legendEl, chartHost);
 
   fanList = h('div', { class: 'fan-list' });
@@ -409,7 +419,7 @@ function build() {
   const procCard = h('div', { class: 'card' },
     h('div', { class: 'card-h' }, h('h2', null, 'Top processes'), h('span', { class: 'sub' }, 'right now'), h('div', { class: 'spacer' }),
       seg([{ value: 'cpu', label: 'CPU' }, { value: 'gpu', label: 'GPU' }, { value: 'mem', label: 'Memory' }], procSort, v => { procSort = v; loadProcs(); })),
-    h('table', { class: 'table' }, h('thead', null, h('tr', null, h('th', null, 'Process'), h('th', { class: 'r' }, 'CPU'), h('th', { class: 'r' }, 'GPU'), h('th', { class: 'r' }, 'Memory'))), procBody));
+    h('div', { style: { overflowX: 'auto' } }, h('table', { class: 'table' }, h('thead', null, h('tr', null, h('th', null, 'Process'), h('th', { class: 'r' }, 'CPU'), h('th', { class: 'r' }, 'GPU'), h('th', { class: 'r' }, 'Memory'))), procBody)));
 
   evList = h('div', { class: 'ev-list' });
   const evCard = h('div', { class: 'card' }, h('div', { class: 'card-h' }, h('h2', null, 'Recent events'), h('div', { class: 'spacer' }), h('a', { href: '#/alerts', class: 'small' }, 'All events →')), evList);
@@ -449,6 +459,6 @@ export default {
   },
   unmount() { clearInterval(procTimer); clearInterval(evTimer); chart?.destroy(); chart = null; tilesRo?.disconnect(); tilesRo = null; },
   tick,
-  meta() { build(); },
-  config() { renderPinned(); renderLegend(chartSeries()); updateChart(); },
+  meta() { keepFocus(root, build); },
+  config() { tiles.forEach(t => t.names?.()); fanKey = ''; renderFans(); renderPinned(); renderLegend(chartSeries()); updateChart(); },
 };
